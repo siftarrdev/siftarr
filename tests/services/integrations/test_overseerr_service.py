@@ -44,6 +44,8 @@ class TestUnconfigured:
         assert await service.get_media_details("movie", 123) is None
         assert await service.decline_request(1) is False
         assert await service.approve_request(1) is False
+        assert await service.mark_media_available(5) is False
+        assert await service.resolve_media_id("movie", 123, [1]) is None
         assert http_stub.requests == []
 
     def test_unset_url_gives_empty_base_url(self):
@@ -261,6 +263,71 @@ class TestDeclineAndApprove:
         (request,) = http_stub.requests
         assert str(request.url) == "http://localhost:5055/api/v1/request/123/approve"
         assert request.headers["X-Api-Key"] == "test"
+
+
+class TestMarkMediaAvailable:
+    @pytest.mark.parametrize(
+        ("outcome", "expected_ok"),
+        [
+            (httpx.Response(200, json={"id": 5, "status": 5}), True),
+            (httpx.Response(404), False),
+            (httpx.Response(500), False),
+            (httpx.ConnectError("Network error"), False),
+        ],
+        ids=["ok", "not_found", "server_error", "network_error"],
+    )
+    async def test_posts_media_id_with_is4k_false(
+        self, overseerr_service, http_stub, outcome, expected_ok
+    ):
+        http_stub.reply(outcome)
+
+        assert await overseerr_service.mark_media_available(5) is expected_ok
+
+        (request,) = http_stub.requests
+        assert request.method == "POST"
+        assert request.url.path == "/api/v1/media/5/available"
+        assert request.headers["X-Api-Key"] == "test"
+        assert json.loads(request.content) == {"is4k": False}
+
+
+class TestResolveMediaId:
+    async def test_uses_linked_request_media_id(self, overseerr_service, http_stub):
+        http_stub.reply(httpx.Response(200, json={"id": 11, "media": {"id": 42, "tmdbId": 9}}))
+
+        assert await overseerr_service.resolve_media_id("tv", 9, [11]) == 42
+
+        (request,) = http_stub.requests
+        assert request.url.path == "/api/v1/request/11"
+
+    async def test_falls_back_to_tmdb_lookup_when_linked_request_is_gone(
+        self, overseerr_service, http_stub
+    ):
+        http_stub.reply(httpx.Response(404))
+        http_stub.reply(httpx.Response(200, json={"id": 9, "mediaInfo": {"id": 77}}))
+
+        assert await overseerr_service.resolve_media_id("movie", 9, [11]) == 77
+
+        assert [r.url.path for r in http_stub.requests] == ["/api/v1/request/11", "/api/v1/movie/9"]
+
+    @pytest.mark.parametrize(
+        "tmdb_reply",
+        [
+            httpx.Response(200, json={"id": 9}),
+            httpx.Response(200, json={"id": 9, "mediaInfo": {}}),
+            httpx.Response(404),
+        ],
+        ids=["no_media_info", "media_info_without_id", "not_found"],
+    )
+    async def test_returns_none_when_seerr_has_no_media_id(
+        self, overseerr_service, http_stub, tmdb_reply
+    ):
+        http_stub.reply(tmdb_reply)
+
+        assert await overseerr_service.resolve_media_id("movie", 9, []) is None
+
+    async def test_returns_none_without_ids_to_look_up(self, overseerr_service, http_stub):
+        assert await overseerr_service.resolve_media_id("movie", None, []) is None
+        assert http_stub.requests == []
 
 
 @pytest.mark.parametrize(

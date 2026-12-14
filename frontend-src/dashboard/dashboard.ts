@@ -77,6 +77,11 @@ function initDashboard() {
       window.chooseLargeTvSearch('none');
       return;
     }
+    const seerrModal = document.getElementById('seerr-available-modal');
+    if (e.key === 'Escape' && seerrModal && !seerrModal.classList.contains('hidden')) {
+      window.closeSeerrAvailableModal();
+      return;
+    }
     if (modal.classList.contains('hidden')) return;
     if (e.key === 'Escape') {
       const dropdown = document.getElementById('tv-search-scope-menu');
