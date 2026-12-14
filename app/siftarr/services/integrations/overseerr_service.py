@@ -2,7 +2,7 @@
 
 import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 import httpx
@@ -203,6 +203,11 @@ class OverseerrService:
     def _configured(self) -> bool:
         return bool(self.base_url and self.api_key)
 
+    @property
+    def is_configured(self) -> bool:
+        """Return True when both the Seerr URL and API key are set."""
+        return self._configured
+
     async def _send(
         self,
         method: str,
@@ -319,3 +324,41 @@ class OverseerrService:
     async def approve_request(self, request_id: int) -> bool:
         """Approve a request in Overseerr via API."""
         return await self._post_ok(f"request/{request_id}/approve")
+
+    async def mark_media_available(self, media_id: int) -> bool:
+        """Mark media available in Seerr. For TV this marks every season.
+
+        Args:
+            media_id: Seerr's internal media ID (not the TMDB ID).
+        """
+        return await self._post_ok(f"media/{media_id}/available", {"is4k": False})
+
+    async def resolve_media_id(
+        self,
+        media_type: str,
+        tmdb_id: int | None,
+        linked_request_ids: list[int],
+    ) -> int | None:
+        """Find Seerr's internal media ID for a movie or show.
+
+        Tries each linked Seerr request first, then falls back to a TMDB lookup.
+        Returns None when Seerr does not know the media or cannot be reached.
+        """
+        for request_id in linked_request_ids:
+            media_id = _media_id_from(((await self.get_request(request_id)) or {}).get("media"))
+            if media_id is not None:
+                return media_id
+        if tmdb_id:
+            details = await self.get_media_details(media_type, tmdb_id)
+            return _media_id_from((details or {}).get("mediaInfo"))
+        return None
+
+
+def _media_id_from(media: object) -> int | None:
+    """Read a positive integer ``id`` from a Seerr MediaInfo payload."""
+    if not isinstance(media, dict):
+        return None
+    media_id = cast(dict[str, Any], media).get("id")
+    if isinstance(media_id, int) and not isinstance(media_id, bool) and media_id > 0:
+        return media_id
+    return None

@@ -775,3 +775,62 @@ async def mark_season_all_available(
 
     await db.commit()
     return JSONResponse({"status": "ok"})
+
+
+@router.post("/{request_id}/seerr-mark-available", response_model=None)
+async def mark_available_in_seerr(
+    request_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    """Mark a movie or show as available in Seerr.
+
+    This does not change the local request status. For TV, Seerr marks every
+    season available because it has no per-season status.
+    """
+    request = await load_request_or_404(db, request_id)
+    overseerr_service = OverseerrService(settings=get_settings())
+    if not overseerr_service.is_configured:
+        return JSONResponse(
+            {"status": "error", "message": "Seerr is not configured"}, status_code=400
+        )
+
+    media_id = await overseerr_service.resolve_media_id(
+        request.media_type.value,
+        request.tmdb_id,
+        await get_linked_overseerr_request_ids(db, request),
+    )
+    if media_id is None:
+        return JSONResponse(
+            {"status": "error", "message": "Could not find this media in Seerr"}, status_code=404
+        )
+
+    activity_log = ActivityLogService(db)
+    if not await overseerr_service.mark_media_available(media_id):
+        await activity_log.log(
+            EventType.ERROR,
+            request_id=request_id,
+            details={
+                "action": "seerr_mark_available",
+                "seerr_media_id": media_id,
+                "result": "failed",
+            },
+        )
+        await db.commit()
+        return JSONResponse(
+            {"status": "error", "message": "Seerr rejected the request or could not be reached"},
+            status_code=502,
+        )
+
+    await activity_log.log(
+        EventType.SEERR_MARKED_AVAILABLE,
+        request_id=request_id,
+        details={"seerr_media_id": media_id, "result": "ok"},
+    )
+    await db.commit()
+    return JSONResponse(
+        {
+            "status": "ok",
+            "message": "Marked available in Seerr",
+            "seerr_media_id": media_id,
+        }
+    )

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { refreshCurrentTabContent } from '../../frontend-src/dashboard/core.ts';
-import { loadSearchHistory } from '../../frontend-src/dashboard/details.ts';
+import { buildSeerrSeasonRows, loadSearchHistory } from '../../frontend-src/dashboard/details.ts';
 import { openReplaceModalFromElement } from '../../frontend-src/dashboard/modals.ts';
 import { dashboardState } from '../../frontend-src/dashboard/core/state.ts';
 
@@ -126,5 +126,21 @@ describe('dashboard regressions', () => {
     await newer;
     expect(document.querySelector('#request-details-search-history').textContent).toContain('Loading search history');
     expect(document.getElementById('activity-count').textContent).toBe('');
+  });
+
+  it('counts only aired episodes in the Seerr season list', () => {
+    const data = {
+      tv_info: {
+        seasons: [
+          { season_number: 1, available_count: 10, total_count: 10, unreleased_count: 0 },
+          { season_number: 2, available_count: 3, total_count: 10, unreleased_count: 2 },
+        ],
+      },
+    };
+
+    expect(buildSeerrSeasonRows(data)).toEqual([
+      { seasonNumber: 1, plexCount: 10, airedCount: 10 },
+      { seasonNumber: 2, plexCount: 3, airedCount: 8 },
+    ]);
   });
 });

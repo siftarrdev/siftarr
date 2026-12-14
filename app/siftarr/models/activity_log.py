@@ -19,6 +19,7 @@ class EventType(enum.StrEnum):
     DOWNLOAD_COMPLETED = "download_completed"
     PLEX_AVAILABLE = "plex_available"
     EPISODE_MARKED_AVAILABLE = "episode_marked_available"
+    SEERR_MARKED_AVAILABLE = "seerr_marked_available"
     REQUEST_STATUS_CHANGED = "request_status_changed"
     ERROR = "error"
 

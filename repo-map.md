@@ -142,7 +142,7 @@ HTTP route layer.
 - `auth_router.py` — Plex SSO auth endpoints (login page, first-login admin claim, initial Plex sync gate page/completion, same-admin token refresh, guarded full Plex sync kick-off after later successful admin sign-in, non-admin denial UX, logout, session info); included without global auth dependency
 - `dashboard.py` — main dashboard page routes; `GET /api/downloads` (unfinished) and `GET /api/torrents/completed` (live completed) both return qBittorrent torrents grouped by owning Siftarr request with per-group totals, lifecycle actions limited to matched Siftarr rows
 - `dashboard_api.py` — dashboard JSON endpoints for details/search/history data, including validated detail-release filter/sort query controls
-- `dashboard_actions.py` — dashboard-triggered actions and mutations, including per-release staging, direct approval, and manual candidate rejection
+- `dashboard_actions.py` — dashboard-triggered actions and mutations, including per-release staging, direct approval, and manual candidate rejection, and the manual "Mark available in Seerr" action (`POST /requests/{id}/seerr-mark-available`)
 - `search_sse.py` — SSE streaming endpoints for live search progress and post-commit `results_updated` notifications; `/requests/{id}/search/stream` supports TV `search_mode=new|full`, and TV season-pack, multi-season, and episode scope streams back the targeted dashboard searches
 - `rules.py` — rule management UI/API, including unified rule listing, multi-title testing, modal create/edit actions, export, import preview/apply flows that merge explicit keep selections from existing and imported rules, and the Rules-area staging decision-log page for rule tuning
 - `settings.py` — settings UI (connection test/save/reset, scheduler interval save/reset, staging toggle, Plex rescan, Overseerr sync, cache/reseed actions, SSE progress streams, API key management, Plex SSO status, non-secret settings backup preview/restore, qBit mover enable/paths/retention settings and manual trigger, and Settings-hosted background job status/manual triggers); Overseerr reconciliation keys imports by request ID so repeat requests and cross-provider media-ID collisions remain distinct, uses SettingsStore for DB-backed persistence, and keeps the SSO-managed Plex token out of connection saves/resets/backups
@@ -193,7 +193,7 @@ Business logic and integrations, organized into thematic subpackages:
 **`integrations/`** — External service adapters
 - `prowlarr_service.py` — Prowlarr indexer integration; LRU search cache (45s TTL, 50 entries), TV exact-episode, broad-pack, and guarded season-search helpers
 - `qbittorrent_service.py` — qBittorrent download client integration; includes idempotent single/bulk torrent add, unfinished/completed listing, serialized `save_path`/`seeding_time` access, `set_torrent_location()` with `move=True`, and torrent deletion with configurable file removal
-- `overseerr_service.py` — Overseerr request management integration; media-details cache has a 60s TTL, expiry pruning, and a 512-entry LRU bound
+- `overseerr_service.py` — Overseerr request management integration; media-details cache has a 60s TTL, expiry pruning, and a 512-entry LRU bound; also resolves Seerr media IDs and marks media available
 - `connection_tester.py` — external connectivity test helpers
 - `plex_service/` — Plex media server integration: `service.py` (`PlexService` lookup, scan, episode availability), `cache.py` (scan-cycle cache), `models.py`
 

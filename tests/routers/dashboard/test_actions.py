@@ -709,3 +709,95 @@ async def test_mark_episode_available_returns_404_for_unknown_episode(db):
         await dashboard_actions.mark_episode_available(request_id=1, episode_id=999, db=db)
 
     assert exc_info.value.status_code == 404
+
+
+class _FakeSeerr:
+    """Stand-in for OverseerrService used by the Seerr mark-available route."""
+
+    def __init__(self, *, configured=True, media_id=42, marked=True):
+        self.is_configured = configured
+        self.media_id = media_id
+        self.marked = marked
+        self.resolve_args = None
+        self.marked_ids = []
+
+    async def resolve_media_id(self, media_type, tmdb_id, linked_request_ids):
+        self.resolve_args = (media_type, tmdb_id, linked_request_ids)
+        return self.media_id
+
+    async def mark_media_available(self, media_id):
+        self.marked_ids.append(media_id)
+        return self.marked
+
+
+async def _seerr_activity(db):
+    from sqlalchemy import select
+
+    from app.siftarr.models.activity_log import ActivityLog
+
+    rows = (await db.execute(select(ActivityLog).order_by(ActivityLog.id))).scalars().all()
+    return [(row.event_type, json.loads(row.details)) for row in rows]
+
+
+@pytest.fixture
+def fake_seerr(monkeypatch):
+    def install(**kwargs):
+        fake = _FakeSeerr(**kwargs)
+        monkeypatch.setattr(dashboard_actions, "OverseerrService", lambda settings=None: fake)
+        return fake
+
+    return install
+
+
+@pytest.mark.asyncio
+async def test_seerr_mark_available_calls_seerr_logs_activity_and_keeps_local_status(
+    db, fake_seerr
+):
+    request = await make_request(db, overseerr_request_id=11, tmdb_id=603)
+    fake = fake_seerr()
+
+    response = await dashboard_actions.mark_available_in_seerr(request.id, db=db)
+
+    assert response.status_code == 200
+    assert json.loads(cast(bytes, response.body))["seerr_media_id"] == 42
+    assert fake.resolve_args == ("movie", 603, [11])
+    assert fake.marked_ids == [42]
+    assert await _seerr_activity(db) == [
+        ("seerr_marked_available", {"seerr_media_id": 42, "result": "ok"})
+    ]
+    await db.refresh(request)
+    assert request.status == RequestStatus.PENDING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seerr_kwargs", "expected_status", "expected_message"),
+    [
+        ({"configured": False}, 400, "not configured"),
+        ({"media_id": None}, 404, "Could not find"),
+        ({"marked": False}, 502, "Seerr rejected"),
+    ],
+    ids=["unconfigured", "media_id_unresolved", "seerr_non_200"],
+)
+async def test_seerr_mark_available_returns_clear_error(
+    db, fake_seerr, seerr_kwargs, expected_status, expected_message
+):
+    request = await make_request(db, overseerr_request_id=11)
+    fake = fake_seerr(**seerr_kwargs)
+
+    response = await dashboard_actions.mark_available_in_seerr(request.id, db=db)
+
+    assert response.status_code == expected_status
+    body = json.loads(cast(bytes, response.body))
+    assert body["status"] == "error"
+    assert expected_message in body["message"]
+    if expected_status != 502:
+        assert fake.marked_ids == []
+        assert await _seerr_activity(db) == []
+    else:
+        assert await _seerr_activity(db) == [
+            (
+                "error",
+                {"action": "seerr_mark_available", "seerr_media_id": 42, "result": "failed"},
+            )
+        ]

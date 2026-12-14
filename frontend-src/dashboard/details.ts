@@ -258,6 +258,7 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
   const releases = document.getElementById('request-details-releases');
   const overseerrLink = document.getElementById('request-details-overseerr-link');
   const refreshPlexBtn = document.getElementById('request-details-refresh-plex');
+  const seerrAvailableBtn = document.getElementById('request-details-seerr-available-btn');
   const searchBtn = document.getElementById('request-details-search-btn');
   const tvSearchBtn = document.getElementById('request-details-tv-search-btn');
   const tvFullSearchBtn = document.getElementById('request-details-tv-full-search-btn');
@@ -294,6 +295,9 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
   }
   if (refreshPlexBtn) {
     refreshPlexBtn.classList.add('hidden');
+  }
+  if (seerrAvailableBtn) {
+    seerrAvailableBtn.classList.add('hidden');
   }
   if (searchBtn) {
     searchBtn.classList.add('hidden');
@@ -391,6 +395,10 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
 
     if (data.request.media_type === 'tv' && refreshPlexBtn) {
       refreshPlexBtn.classList.remove('hidden');
+    }
+
+    if (seerrAvailableBtn && data.overseerr?.status !== 'available') {
+      seerrAvailableBtn.classList.remove('hidden');
     }
 
     if (data.request.media_type === 'movie' && searchBtn) {
@@ -754,6 +762,88 @@ export async function refreshPlexAndReload() {
   }
 }
 
+// Plex episode count vs aired episode count for each season, from the loaded details payload.
+export function buildSeerrSeasonRows(data = window.currentDetailsData) {
+  return (data?.tv_info?.seasons || []).map(function (season) {
+    const total = Number(season.total_count || 0);
+    const unreleased = Number(season.unreleased_count || 0);
+    return {
+      seasonNumber: season.season_number,
+      plexCount: Number(season.available_count || 0),
+      airedCount: Math.max(total - unreleased, 0),
+    };
+  });
+}
+
+function setSeerrModalError(message) {
+  const errorEl = document.getElementById('seerr-available-error');
+  if (!errorEl) return;
+  errorEl.textContent = message || '';
+  errorEl.classList.toggle('hidden', !message);
+}
+
+export function openSeerrAvailableModal() {
+  const modal = document.getElementById('seerr-available-modal');
+  if (!modal || !dashboardState.currentRequestId) return;
+  const isTv = window.currentRequestMediaType === 'tv';
+  const seasonsEl = document.getElementById('seerr-available-seasons');
+  const warningEl = document.getElementById('seerr-available-warning');
+  const rows = isTv ? buildSeerrSeasonRows() : [];
+  if (seasonsEl) {
+    seasonsEl.innerHTML = rows
+      .map(function (row) {
+        const incomplete = row.plexCount < row.airedCount;
+        return (
+          '<div class="flex items-center justify-between px-3 py-2"><span class="text-gray-200">Season ' +
+          escapeHtml(String(row.seasonNumber)) +
+          '</span><span class="tabular-nums ' +
+          (incomplete ? 'text-yellow-400' : 'text-gray-400') +
+          '">' +
+          row.plexCount +
+          ' of ' +
+          row.airedCount +
+          ' aired episodes on Plex</span></div>'
+        );
+      })
+      .join('');
+    seasonsEl.classList.toggle('hidden', rows.length === 0);
+  }
+  if (warningEl) warningEl.classList.toggle('hidden', !isTv);
+  setSeerrModalError('');
+  const submitBtn = document.getElementById('seerr-available-submit-btn');
+  if (submitBtn) submitBtn.disabled = false;
+  modal.classList.remove('hidden');
+  submitBtn?.focus();
+}
+
+export function closeSeerrAvailableModal() {
+  document.getElementById('seerr-available-modal')?.classList.add('hidden');
+}
+
+export async function submitSeerrAvailable() {
+  const requestId = dashboardState.currentRequestId;
+  if (!requestId) return;
+  const submitBtn = document.getElementById('seerr-available-submit-btn');
+  if (submitBtn) submitBtn.disabled = true;
+  setSeerrModalError('');
+  try {
+    const response = await fetch('/requests/' + requestId + '/seerr-mark-available', {
+      method: 'POST',
+      headers: { Accept: 'application/json' },
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(payload.message || 'Server error: ' + response.status);
+    }
+    closeSeerrAvailableModal();
+    if (window.showToast) window.showToast(payload.message || 'Marked available in Seerr');
+    await openRequestDetails(requestId, dashboardState.currentDetailsIndex, { preserveUiState: true });
+  } catch (err) {
+    setSeerrModalError(err instanceof Error ? err.message : 'Could not mark available in Seerr');
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
 export async function searchRequestFromDetails() {
   if (!dashboardState.currentRequestId) return;
   const btn = document.getElementById('request-details-search-btn');
@@ -809,6 +899,7 @@ function renderTimeline(timelineData, options = {}) {
     download_completed: 'bg-purple-500',
     plex_available: 'bg-green-500',
     episode_marked_available: 'bg-green-500',
+    seerr_marked_available: 'bg-green-500',
     error: 'bg-red-500',
     request_status_changed: 'bg-gray-500',
   };
@@ -822,6 +913,7 @@ function renderTimeline(timelineData, options = {}) {
     download_completed: 'Download completed',
     plex_available: 'Available on Plex',
     episode_marked_available: 'Episode marked available',
+    seerr_marked_available: 'Marked available in Seerr',
     error: 'Error',
     request_status_changed: 'Status changed',
   };
@@ -954,6 +1046,9 @@ Object.assign(window, {
   cancelLiveDetailsRefresh,
   chooseLargeTvSearch,
   closeActivityPanel,
+  closeSeerrAvailableModal,
+  openSeerrAvailableModal,
+  submitSeerrAvailable,
   confirmLargeTvSearch,
   ensureDetailsControlHandlers,
   isActivityPanelOpen,
