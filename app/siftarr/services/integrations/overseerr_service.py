@@ -1,5 +1,6 @@
 """Service for interacting with Overseerr API."""
 
+import logging
 import time
 from collections import OrderedDict
 from typing import Any, cast
@@ -9,6 +10,8 @@ import httpx
 
 from app.siftarr.config import Settings, get_settings
 from app.siftarr.services.utils.http_client import get_shared_client
+
+logger = logging.getLogger(__name__)
 
 _MEDIA_DETAILS_CACHE: OrderedDict[tuple[str, int], tuple[float, dict]] = OrderedDict()
 _MEDIA_DETAILS_CACHE_TTL = 60.0
@@ -243,7 +246,12 @@ class OverseerrService:
         """POST to a path and return True on HTTP 200, else False."""
         kwargs: dict[str, Any] = {} if json is None else {"json": json}
         response = await self._send("POST", path, **kwargs)
-        return response is not None and response.status_code == 200
+        if response is None:
+            return False
+        if response.status_code != 200:
+            logger.warning("Seerr POST %s returned HTTP %s", path, response.status_code)
+            return False
+        return True
 
     async def request_exists(self, request_id: int) -> bool | None:
         """Return True/False if Overseerr confirms the request, or None if unknown."""

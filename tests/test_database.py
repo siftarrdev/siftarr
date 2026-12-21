@@ -259,3 +259,39 @@ async def test_init_db_leaves_app_logging_enabled(tmp_path):
         assert app_logger.isEnabledFor(logging.INFO)
     finally:
         root.setLevel(previous_level)
+
+
+def test_dedupe_migration_keeps_first_approval_row_and_other_rows(tmp_path):
+    path = tmp_path / "dedupe.db"
+    config = Config("alembic.ini")
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{path}")
+    config.attributes["configure_logger"] = False
+    command.upgrade(config, "e3f4a5b6c7d8")
+
+    failed = (
+        '{"action": "overseerr_approve", "reason": "qbit_present_evidence", "status": "failed"}'
+    )
+    ok = '{"action": "overseerr_approve", "reason": "qbit_present_evidence", "status": "ok"}'
+    rows = [
+        (1, 1, "error", failed),
+        (2, 1, "error", failed),  # repeat
+        (3, 2, "error", failed),  # other request
+        (4, 1, "request_status_changed", ok),
+        (5, 1, "request_status_changed", ok),  # repeat
+        (6, 1, "error", '{"action": "other"}'),
+        (7, 1, "error", '{"action": "other"}'),
+        (8, 1, "error", "not json overseerr_approve"),
+        (9, None, "error", None),
+    ]
+    with sqlite3.connect(path) as db:
+        db.executemany(
+            "INSERT INTO activity_logs (id, request_id, event_type, details, created_at) "
+            "VALUES (?, ?, ?, ?, '2026-12-01 00:00:00')",
+            rows,
+        )
+
+    command.upgrade(config, "head")
+
+    with sqlite3.connect(path) as db:
+        kept = [row[0] for row in db.execute("SELECT id FROM activity_logs ORDER BY id")]
+    assert kept == [1, 3, 4, 6, 7, 8, 9]

@@ -227,6 +227,8 @@ async def test_approval_approves_every_linked_seerr_request(session):
     await session.commit()
 
     service = MagicMock()
+    service.get_request = AsyncMock(return_value={"status": 1})
+    service.normalize_request_status.return_value = "pending"
     service.approve_request = AsyncMock(return_value=True)
     with patch(
         "app.siftarr.services.lifecycle.overseerr_sync_service.OverseerrService",
