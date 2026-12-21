@@ -18,6 +18,7 @@ import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import date
+from math import ceil
 from typing import Any
 
 from sqlalchemy import select
@@ -149,6 +150,11 @@ class TVDecisionService:
         size = limit - reserved
         start = turn * size % len(rest)
         return newest_first[:reserved] + [rest[(start + i) % len(rest)] for i in range(size)]
+
+    @staticmethod
+    def _runs_for_full_pass(count: int, limit: int, reserved: int) -> int:
+        """Return how many runs of ``_rotating_window`` reach every item."""
+        return 1 if count <= limit else ceil((count - reserved) / (limit - reserved))
 
     def _get_loaded_episode_targets(
         self, request: Request, *, actionable_only: bool, excluded_ids: set[int] | None = None
@@ -823,6 +829,7 @@ class TVDecisionService:
                 all_selected_releases.append(evaluation)
 
         truncated = False
+        full_pass_runs = 1
         season_queries: list[int] = []
         if not full_search and pack_eligible_seasons:
             season_queries = [s for s in requested_seasons if s in pack_eligible_season_set]
@@ -834,6 +841,9 @@ class TVDecisionService:
                     turn,
                 )
                 truncated = len(window) < len(season_queries)
+                full_pass_runs = self._runs_for_full_pass(
+                    len(season_queries), MAX_AUTOMATIC_SEASON_QUERIES, ALWAYS_SEARCHED_SEASONS
+                )
                 season_queries = window
             (
                 pack_evaluations,
@@ -859,13 +869,18 @@ class TVDecisionService:
                 for season in request.seasons
                 for episode in season.episodes
             }
+            exact_limit = MAX_AUTOMATIC_QUERIES - len(season_queries)
+            full_pass_runs = max(
+                full_pass_runs,
+                self._runs_for_full_pass(len(exact_targets), exact_limit, ALWAYS_SEARCHED_EPISODES),
+            )
             window = self._rotating_window(
                 sorted(
                     exact_targets,
                     key=lambda target: (air_dates.get(target) or date.min, target),
                     reverse=True,
                 ),
-                MAX_AUTOMATIC_QUERIES - len(season_queries),
+                exact_limit,
                 ALWAYS_SEARCHED_EPISODES,
                 turn,
             )
@@ -1284,4 +1299,5 @@ class TVDecisionService:
             "rejection_reasons": list(set(rejection_reasons))[:5],
             "search_errors": all_errors,
             "search_failed": search_failed,
+            "full_pass_runs": full_pass_runs,
         }

@@ -221,9 +221,11 @@ async def test_automatic_tv_search_is_capped_and_reaches_old_episodes(db):
         request.retry_count = turn
         await db.commit()
         prowlarr = _recording_prowlarr()
-        await TVDecisionService(db, prowlarr, MagicMock()).process_request(
+        result = await TVDecisionService(db, prowlarr, MagicMock()).process_request(
             request.id, automatic=True
         )
+        # Tells the scheduler how long to stay on the normal interval.
+        assert result["full_pass_runs"] == 3
         numbers = {episode for _, episode in prowlarr.episodes}
         assert len(prowlarr.episodes) == MAX_AUTOMATIC_QUERIES
         assert set(range(56, 61)) <= numbers
@@ -285,3 +287,25 @@ async def test_staged_episodes_are_not_searched_or_restaged(db):
     await TVDecisionService(db, prowlarr, MagicMock()).process_request(request_id, automatic=True)
 
     assert prowlarr.episodes == [(1, 3)]
+
+
+async def test_large_show_stays_daily_until_every_episode_had_a_turn(
+    monkeypatch, session_maker, db
+):
+    request = await make_request(db, media_type=MediaType.TV)
+    await make_season(db, request, 1, episodes=1)
+    request.retry_count = 19
+    request.next_retry_at = _now()
+    await db.commit()
+    monkeypatch.setattr(
+        TVDecisionService,
+        "process_request",
+        AsyncMock(return_value={"status": "pending", "message": "none", "full_pass_runs": 30}),
+    )
+
+    await SchedulerService(session_maker)._retry_ready_pending_items()
+
+    request = await _reload(session_maker, request.id)
+    assert request.retry_count == 20
+    assert request.next_retry_at is not None
+    assert request.next_retry_at < _now() + timedelta(days=2)

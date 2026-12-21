@@ -144,7 +144,7 @@ received ──► searching ──► pending retry
 
 When staging mode is disabled, accepted releases skip review and go directly to qBittorrent.
 
-Siftarr checks the pending queue every hour and searches up to 10 due requests, oldest first. A request with no acceptable release is searched daily for 7 days, then weekly. It stays pending. A search that fails because Prowlarr does not answer is not counted. An automatic TV search sends at most 25 season and episode queries, so large shows are covered over several runs.
+Siftarr checks the pending queue every hour and searches up to 10 due requests, oldest first. A request with no acceptable release is searched daily for 7 days, then weekly. It stays pending. A large show stays on daily searches until every missing episode has had a turn. A search that fails because Prowlarr does not answer is not counted. An automatic TV search sends at most 25 season and episode queries, so large shows are covered over several runs.
 
 ## Rules at a glance
 

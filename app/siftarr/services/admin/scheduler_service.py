@@ -143,12 +143,14 @@ class SchedulerService:
         request_id: int,
         error_message: str,
         runtime_settings: Any,
+        full_pass_runs: int = 1,
     ) -> None:
         await queue_service.update_error(request_id, error_message, commit=False)
         _, slowed_down = await queue_service.mark_retry_failed(
             request_id,
             retry_interval_hours=self._get_retry_interval_hours(runtime_settings),
-            max_retries=self._get_max_retry_attempts(runtime_settings),
+            # A large show stays on the normal interval until every episode had a turn.
+            max_retries=max(self._get_max_retry_attempts(runtime_settings), full_pass_runs),
             commit=False,
         )
         await queue_service.db.commit()
@@ -405,6 +407,7 @@ class SchedulerService:
                         request_id=request_id,
                         error_message=result.get("message", "Unknown error"),
                         runtime_settings=runtime_settings,
+                        full_pass_runs=result.get("full_pass_runs", 1),
                     )
             except Exception as e:
                 logger.error("Error processing request %s: %s", request_id, e)
