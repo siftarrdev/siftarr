@@ -227,11 +227,11 @@ async def process_request_background(request_id: int) -> None:
             qbittorrent = QbittorrentService(settings=settings)
 
             if request.media_type == MediaType.MOVIE:
-                decision_service = MovieDecisionService(db, prowlarr, qbittorrent)
+                movie_service = MovieDecisionService(db, prowlarr, qbittorrent)
+                result = await movie_service.process_request(request_id)
             else:
-                decision_service = TVDecisionService(db, prowlarr, qbittorrent)
-
-            result = await decision_service.process_request(request_id)
+                tv_service = TVDecisionService(db, prowlarr, qbittorrent)
+                result = await tv_service.process_request(request_id, automatic=True)
             logger.info(
                 "Request processing complete: request_id=%s status=%s",
                 request_id,

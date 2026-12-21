@@ -18,6 +18,7 @@ import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import date
+from math import ceil
 from typing import Any
 
 from sqlalchemy import select
@@ -49,7 +50,10 @@ from app.siftarr.services.lifecycle.episode_derive import (
     derive_request_status_from_episodes,
     derive_season_status,
 )
-from app.siftarr.services.lifecycle.pending_queue_service import PendingQueueService
+from app.siftarr.services.lifecycle.pending_queue_service import (
+    PendingQueueService,
+    get_staged_episode_ids,
+)
 from app.siftarr.services.releases.release_parser import (
     cached_parse_release_coverage,
     is_exact_single_episode_release,
@@ -71,6 +75,12 @@ logger = logging.getLogger(__name__)
 
 MAX_CONCURRENT_SEARCHES = 5
 MAX_CONCURRENT_EXACT_EPISODE_SEARCHES = 3
+# Limits for one automatic run of one request. Manual searches have none.
+MAX_AUTOMATIC_QUERIES = 25
+MAX_AUTOMATIC_SEASON_QUERIES = 8
+# The newest items are searched on every run; the rest take turns.
+ALWAYS_SEARCHED_SEASONS = 2
+ALWAYS_SEARCHED_EPISODES = 5
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 CancellationCheck = Callable[[], bool]
 ACTIONABLE_EXCLUDED_STATUSES = {
@@ -129,8 +139,25 @@ class TVDecisionService:
         # Episode sync marks undated placeholders for unaired episodes UNRELEASED.
         return getattr(episode, "status", RequestStatus.PENDING) != RequestStatus.UNRELEASED
 
+    @staticmethod
+    def _rotating_window[Item](
+        newest_first: list[Item], limit: int, reserved: int, turn: int
+    ) -> list[Item]:
+        """Pick ``limit`` items: the newest ones plus the next slice of the rest."""
+        if len(newest_first) <= limit:
+            return newest_first
+        rest = newest_first[reserved:]
+        size = limit - reserved
+        start = turn * size % len(rest)
+        return newest_first[:reserved] + [rest[(start + i) % len(rest)] for i in range(size)]
+
+    @staticmethod
+    def _runs_for_full_pass(count: int, limit: int, reserved: int) -> int:
+        """Return how many runs of ``_rotating_window`` reach every item."""
+        return 1 if count <= limit else ceil((count - reserved) / (limit - reserved))
+
     def _get_loaded_episode_targets(
-        self, request: Request, *, actionable_only: bool
+        self, request: Request, *, actionable_only: bool, excluded_ids: set[int] | None = None
     ) -> tuple[list[int], dict[int, list[int]]]:
         seasons: list[int] = []
         episodes_by_season: dict[int, list[int]] = {}
@@ -140,10 +167,12 @@ class TVDecisionService:
             if not episodes:
                 seasons.append(season_number)
                 continue
-            if actionable_only:
-                targets = [ep.episode_number for ep in episodes if self._episode_is_actionable(ep)]
-            else:
-                targets = [ep.episode_number for ep in episodes if self._episode_is_aired(ep)]
+            wanted = self._episode_is_actionable if actionable_only else self._episode_is_aired
+            targets = [
+                ep.episode_number
+                for ep in episodes
+                if wanted(ep) and not (excluded_ids and ep.id in excluded_ids)
+            ]
             if targets:
                 seasons.append(season_number)
                 episodes_by_season[season_number] = sorted(targets)
@@ -301,10 +330,10 @@ class TVDecisionService:
         seasons: Sequence[int],
         progress_callback: ProgressCallback | None = None,
         cancellation_check: CancellationCheck | None = None,
-    ) -> tuple[list[ReleaseEvaluation], list[str], set[str]]:
+    ) -> tuple[list[ReleaseEvaluation], list[str], set[str], int]:
         """Run one logical paginated season sweep per requested season and dedupe results."""
         if not seasons:
-            return [], [], set()
+            return [], [], set(), 0
 
         logger.info(
             "TV season sweeps started: request_id=%s title=%s seasons=%s source=prowlarr",
@@ -355,8 +384,11 @@ class TVDecisionService:
         evaluated_releases: list[ReleaseEvaluation] = []
         errors: list[str] = []
         seen_keys: set[str] = set()
+        failed_queries = 0
 
         for season, search_result in zip(seasons, search_results, strict=False):
+            if not isinstance(search_result, ProwlarrSearchResult) or search_result.failed:
+                failed_queries += 1
             if isinstance(search_result, Exception):
                 logger.warning(
                     "TV season sweep failed: request_id=%s season=%s error=%s",
@@ -410,7 +442,7 @@ class TVDecisionService:
                 }
             )
 
-        return evaluated_releases, errors, seen_keys
+        return evaluated_releases, errors, seen_keys, failed_queries
 
     async def _search_exact_episode_fallbacks_and_evaluate(
         self,
@@ -617,6 +649,7 @@ class TVDecisionService:
         progress_callback: ProgressCallback | None = None,
         search_mode: str = "new",
         cancellation_check: CancellationCheck | None = None,
+        automatic: bool = False,
     ) -> dict:
         """
         Process a TV request search.
@@ -625,6 +658,8 @@ class TVDecisionService:
             request_id: The ID of the request to search.
             search_mode: "new" targets missing/actionable aired episodes; "full"
                 refreshes all aired exact episode results plus one broad TV pack query.
+            automatic: Background run. Limits the indexer queries (older items take
+                turns by ``retry_count``) and skips episodes a staged torrent covers.
         """
         result = await self.db.execute(
             select(Request)
@@ -670,14 +705,26 @@ class TVDecisionService:
             )
 
         all_requested_seasons = {s.season_number for s in request.seasons}
+        # Read before staging resets the counter.
+        turn = request.retry_count
+        staged_ids = await get_staged_episode_ids(self.db, request.id) if automatic else set()
         full_search = search_mode == "full"
         requested_seasons, requested_episodes = self._get_loaded_episode_targets(
-            request, actionable_only=not full_search
+            request, actionable_only=not full_search, excluded_ids=staged_ids
         )
         actionable_seasons, actionable_episodes = self._get_loaded_episode_targets(
-            request, actionable_only=True
+            request, actionable_only=True, excluded_ids=staged_ids
         )
-        pack_eligible_seasons = self._get_pack_eligible_seasons(request)
+        staged_seasons = {
+            season.season_number
+            for season in request.seasons
+            if any(episode.id in staged_ids for episode in season.episodes)
+        }
+        pack_eligible_seasons = [
+            season
+            for season in self._get_pack_eligible_seasons(request)
+            if season not in staged_seasons
+        ]
         requested_seasons = self._get_sweep_seasons(requested_seasons, requested_episodes)
 
         logger.info(
@@ -752,6 +799,7 @@ class TVDecisionService:
             for episode in episodes
         )
         best_episodes_by_key: dict[tuple[int, int], ReleaseEvaluation] = {}
+        failed_queries = 0
 
         pack_candidates: list[tuple[ReleaseEvaluation, set[int]]] = []
         actionable_season_set = set(actionable_seasons)
@@ -780,15 +828,32 @@ class TVDecisionService:
                 selected_pack_releases.append((evaluation, uncovered_coverage))
                 all_selected_releases.append(evaluation)
 
+        truncated = False
+        full_pass_runs = 1
+        season_queries: list[int] = []
         if not full_search and pack_eligible_seasons:
+            season_queries = [s for s in requested_seasons if s in pack_eligible_season_set]
+            if automatic:
+                window = self._rotating_window(
+                    sorted(season_queries, reverse=True),
+                    MAX_AUTOMATIC_SEASON_QUERIES,
+                    ALWAYS_SEARCHED_SEASONS,
+                    turn,
+                )
+                truncated = len(window) < len(season_queries)
+                full_pass_runs = self._runs_for_full_pass(
+                    len(season_queries), MAX_AUTOMATIC_SEASON_QUERIES, ALWAYS_SEARCHED_SEASONS
+                )
+                season_queries = window
             (
                 pack_evaluations,
                 pack_errors,
                 seen_keys,
+                failed_queries,
             ) = await self._search_season_sweeps_and_evaluate(
                 request,
                 rule_engine,
-                [season for season in requested_seasons if season in pack_eligible_season_set],
+                season_queries,
                 progress_callback=progress_callback,
                 cancellation_check=cancellation_check,
             )
@@ -798,6 +863,30 @@ class TVDecisionService:
 
         exact_targets = [target for target in exact_targets if target[0] not in covered_seasons]
         uncovered_episode_target_keys = set(exact_targets)
+        if automatic:
+            air_dates = {
+                (season.season_number, episode.episode_number): episode.air_date
+                for season in request.seasons
+                for episode in season.episodes
+            }
+            exact_limit = MAX_AUTOMATIC_QUERIES - len(season_queries)
+            full_pass_runs = max(
+                full_pass_runs,
+                self._runs_for_full_pass(len(exact_targets), exact_limit, ALWAYS_SEARCHED_EPISODES),
+            )
+            window = self._rotating_window(
+                sorted(
+                    exact_targets,
+                    key=lambda target: (air_dates.get(target) or date.min, target),
+                    reverse=True,
+                ),
+                exact_limit,
+                ALWAYS_SEARCHED_EPISODES,
+                turn,
+            )
+            truncated = truncated or len(window) < len(exact_targets)
+            exact_targets = window
+        exact_errors: list[str] = []
         if exact_targets:
             (
                 exact_evaluations,
@@ -917,10 +1006,20 @@ class TVDecisionService:
                 }
             )
 
+        # Nothing came back because the queries failed, not because nothing exists.
+        query_count = len(season_queries) + len(exact_targets)
+        search_failed = (
+            not all_evaluated_releases
+            and query_count > 0
+            and failed_queries + len(exact_errors) == query_count
+        )
+
         stored_releases_by_key = await store_search_results(
             self.db,
             request.id,
             all_evaluated_releases,
+            # A partial run must not drop results it did not search for again.
+            purge_stale=not (truncated or search_failed),
         )
         await record_rule_outcomes(
             self.db,
@@ -1134,6 +1233,8 @@ class TVDecisionService:
         )
         if all_errors:
             error_msg = f"Search errors: {'; '.join(all_errors)[:200]}. {error_msg}"
+        if search_failed:
+            error_msg = f"Prowlarr search failed: {'; '.join(all_errors)}"
 
         logger.info(
             "TV search rejected all releases: request_id=%s evaluated=%s rejection_reasons=%s search_errors=%s",
@@ -1197,4 +1298,6 @@ class TVDecisionService:
             "message": f"No releases passed rules. {len(all_evaluated_releases)} releases evaluated.",
             "rejection_reasons": list(set(rejection_reasons))[:5],
             "search_errors": all_errors,
+            "search_failed": search_failed,
+            "full_pass_runs": full_pass_runs,
         }

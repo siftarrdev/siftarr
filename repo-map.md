@@ -201,7 +201,7 @@ Business logic and integrations, organized into thematic subpackages:
 **`lifecycle/`** — Request/media lifecycle and state
 - `lifecycle_service.py` — request lifecycle status transitions (TV DOWNLOADING transitions can be scoped to a release title's episode coverage); 30s TTL stats cache
 - `activity_log_service.py` — activity/audit logging
-- `pending_queue_service.py` — retry pending queue management; supports optional `commit=False` for batched transactions
+- `pending_queue_service.py` — pending queue: retry times (daily, then weekly), orphan re-queueing, staged episode coverage; supports optional `commit=False` for batched transactions
 - `episode_derive.py` — canonical derivation functions for TV episode/season/request statuses
 - `episode_sync_service.py` — syncing episode availability from Overseerr and Plex
 - `download_completion_service.py` — completion detection via qBit torrent list matching; qBit-finished torrents stay active until targeted Plex checks confirm availability
