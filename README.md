@@ -30,7 +30,7 @@ Overseerr webhook/manual sync ──► Siftarr ──► staged review or qBitt
 - **Rule-based release decisions**: exclusions, requirements, weighted scoring, and size limits.
 - **Movie + TV aware**: TV searches prefer season packs when useful and fall back to missing episodes.
 - **Safe staging mode**: review selected torrents before sending them to qBittorrent.
-- **Pending retries**: retry requests that do not have an acceptable release yet.
+- **Pending retries**: keep searching for requests that do not have an acceptable release yet.
 - **Plex SSO browser access**: first Plex login claims the instance as the admin account.
 - **Dashboard controls**: inspect requests, releases, staged items, activity, stats, and settings.
 - **Operational tools**: connection tests, Overseerr sync, Plex sync, default-rule seeding, qBit move/retention settings, and manual maintenance actions.
@@ -144,6 +144,8 @@ received ──► searching ──► pending retry
 
 When staging mode is disabled, accepted releases skip review and go directly to qBittorrent.
 
+Siftarr checks the pending queue every hour and searches up to 10 due requests, oldest first. A request with no acceptable release is searched daily for 7 days, then weekly. It stays pending. A search that fails because Prowlarr does not answer is not counted. An automatic TV search sends at most 25 season and episode queries, so large shows are covered over several runs.
+
 ## Rules at a glance
 
 | Rule type | Effect | Common use |
@@ -180,7 +182,7 @@ Most settings can be edited in the UI. Useful environment variables include:
 | `DATABASE_URL` | SQLite under `/data/db/` | Full database URL override. |
 | `STAGING_MODE_ENABLED` | `true` | Stage selected releases before qBittorrent. |
 | `RETRY_INTERVAL_HOURS` | `24` | Pending retry cadence. |
-| `MAX_RETRY_DURATION_DAYS` | `7` | Pending retry window. |
+| `MAX_RETRY_DURATION_DAYS` | `7` | Days of retries at that cadence before retries become weekly. |
 
 When using an HTTPS reverse proxy, set `SIFTARR_SESSION_HTTPS_ONLY=true` and restart Siftarr. The browser will then send session cookies only over HTTPS. Leave it `false` for HTTP-only local installations; enabling it there prevents browser sessions from working.
 

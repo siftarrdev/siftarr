@@ -186,7 +186,7 @@ class TestProcessRequest:
         engine = MagicMock()
         engine.evaluate.side_effect = lambda release: _passing_eval(release, score=release.seeders)
 
-        evaluated, errors, seen = await service._search_season_sweeps_and_evaluate(
+        evaluated, errors, seen, failed = await service._search_season_sweeps_and_evaluate(
             request, engine, list(range(1, MAX_CONCURRENT_SEARCHES + 4))
         )
 
@@ -198,6 +198,7 @@ class TestProcessRequest:
             if season != 3
         ]
         assert errors == ["boom season 3"]
+        assert failed == 1
         assert seen == {
             f"ih:s{season}" for season in range(1, MAX_CONCURRENT_SEARCHES + 4) if season != 3
         }

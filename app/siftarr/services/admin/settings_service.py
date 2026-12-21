@@ -1106,6 +1106,14 @@ async def prepare_overseerr_import(
     )
 
 
+def _request_retry_run() -> None:
+    """Ask the scheduler, when it runs, to search the queue soon."""
+    from app.siftarr.main import scheduler_service
+
+    if scheduler_service is not None:
+        scheduler_service.request_retry_run()
+
+
 async def import_overseerr_requests(
     db,
     runtime_settings,
@@ -1273,6 +1281,7 @@ async def import_overseerr_requests(
     synced_count = 0
     skipped_count = 0
     new_tv_requests: list[RequestModel] = []
+    imported_requests: list[RequestModel] = []
 
     for index, prepared_request in enumerate(prepared_requests, start=1):
         try:
@@ -1333,6 +1342,7 @@ async def import_overseerr_requests(
                         prefetched_media_details=prepared.media_details,
                         local_episodes=(),
                     )
+                    imported_requests.append(existing_request)
                     if prepared.media_type == MediaType.TV:
                         new_tv_requests.append(existing_request)
                 existing_request_ids.add(prepared.overseerr_request_id)
@@ -1371,6 +1381,7 @@ async def import_overseerr_requests(
                 prefetched_media_details=prepared.media_details,
                 local_episodes=(),
             )
+            imported_requests.append(new_request)
             if prepared.media_type == MediaType.TV:
                 new_tv_requests.append(new_request)
             existing_external_ids.add(external_id)
@@ -1418,6 +1429,13 @@ async def import_overseerr_requests(
                         message=f"Finished TV episode sync for {req.title}.",
                     )
                 )
+
+    # Queue after episode sync, so a queue run never sees a half-imported show.
+    queue_service = PendingQueueService(db)
+    queued = [await queue_service.queue_now(req.id, commit=False) for req in imported_requests]
+    if any(queued):
+        await db.commit()
+        _request_retry_run()
 
     return synced_count, skipped_count
 

@@ -566,7 +566,11 @@ async def retry_pending(
     context = await _build_settings_page_context(request, db)
     if scheduler_service:
         count = await scheduler_service.trigger_retry_now()
-        context["message"] = f"Retrying {count} pending items"
+        context["message"] = (
+            "A pending queue run is already in progress"
+            if count is None
+            else f"Retrying {count} pending items"
+        )
         context["message_type"] = "success"
     else:
         context["message"] = "Scheduler not available"

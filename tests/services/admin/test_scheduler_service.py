@@ -61,6 +61,8 @@ def test_start_registers_jobs(
 
     jobs = {job["id"]: job for job in fake_scheduler.jobs}
     assert "poll_plex_availability" not in jobs
+    assert jobs["retry_pending"]["trigger"].interval == timedelta(hours=1)
+    assert jobs["retry_pending"]["next_run_time"] - datetime.now(UTC) < timedelta(minutes=5)
     assert jobs["poll_overseerr"]["trigger"].interval.total_seconds() == 17 * 60
     assert jobs["plex_recent_scan"]["trigger"].interval.total_seconds() == 7 * 60
     assert jobs["plex_recent_scan"]["kwargs"] == {"trigger_source": "scheduler"}
@@ -282,7 +284,6 @@ async def test_recheck_unreleased_persists_tv_unreleased_and_pending_transitions
 ):
     """Scheduler recheck should persist unreleased and return to pending after release."""
     today = date.today()
-    queued_request_ids: list[int] = []
     monkeypatch.setattr(scheduler_service, "get_settings", lambda: SimpleNamespace())
 
     class FakeOverseerrService:
@@ -295,15 +296,7 @@ async def test_recheck_unreleased_persists_tv_unreleased_and_pending_transitions
         async def close(self):
             return None
 
-    class FakePendingQueueService:
-        def __init__(self, db):
-            self.db = db
-
-        async def add_to_queue(self, request_id):
-            queued_request_ids.append(request_id)
-
     monkeypatch.setattr(scheduler_service, "OverseerrService", FakeOverseerrService)
-    monkeypatch.setattr(scheduler_service, "PendingQueueService", FakePendingQueueService)
 
     request = await make_request(
         db, media_type=MediaType.TV, tmdb_id=12345, status=RequestStatus.COMPLETED
@@ -350,8 +343,35 @@ async def test_recheck_unreleased_persists_tv_unreleased_and_pending_transitions
         released_episode = await episode_three(session)
         assert released_episode is not None
         assert released_episode.status == RequestStatus.PENDING
+        # The newly aired episode is due now.
+        assert refreshed.next_retry_at is not None
+        assert refreshed.next_retry_at <= datetime.now(UTC).replace(tzinfo=None)
+        later = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=20)
+        refreshed.next_retry_at = later
+        refreshed.rejection_reason = "nothing passed"
+        await session.commit()
 
-    assert queued_request_ids == [request.id]
+    # A recheck that changes nothing keeps the retry time and reason.
+    await service._recheck_unreleased()
+
+    async with session_maker() as session:
+        refreshed = await session.get(Request, request.id)
+        assert refreshed is not None
+        assert refreshed.next_retry_at == later
+        assert refreshed.rejection_reason == "nothing passed"
+
+    # An episode airing on an already pending show is due now.
+    async with session_maker() as session:
+        new_season = await make_season(session, request, 2, status=RequestStatus.UNRELEASED)
+        await make_episode(session, new_season, 1, air_date=today, status=RequestStatus.UNRELEASED)
+        await session.commit()
+    await service._recheck_unreleased()
+
+    async with session_maker() as session:
+        refreshed = await session.get(Request, request.id)
+        assert refreshed is not None
+        assert refreshed.next_retry_at is not None
+        assert refreshed.next_retry_at < later
 
 
 @pytest.mark.asyncio
@@ -465,10 +485,10 @@ async def test_plex_poll_records_failed_run_state(monkeypatch):
         pytest.param(
             1,
             {"status": "pending", "message": "still blocked"},
-            RequestStatus.FAILED,
-            0,
+            RequestStatus.PENDING,
+            2,
             "still blocked",
-            id="max_retry_result_fails_request",
+            id="past_limit_retries_weekly",
         ),
         pytest.param(
             0,
@@ -521,8 +541,7 @@ async def test_process_pending_item_retry_outcomes(
         assert refreshed.status == expected_status
         assert refreshed.retry_count == expected_retry_count
         assert refreshed.rejection_reason == expected_reason
-        if expected_status == RequestStatus.FAILED:
-            assert refreshed.next_retry_at is None
-        else:
-            assert refreshed.next_retry_at is not None
-            assert refreshed.next_retry_at >= now + timedelta(hours=23, minutes=59)
+        assert refreshed.next_retry_at is not None
+        interval = timedelta(days=7) if expected_retry_count >= 2 else timedelta(hours=24)
+        assert interval - timedelta(minutes=1) <= refreshed.next_retry_at - now
+        assert refreshed.next_retry_at - now <= interval + timedelta(minutes=1)

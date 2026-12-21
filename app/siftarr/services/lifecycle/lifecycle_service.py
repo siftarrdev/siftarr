@@ -48,7 +48,7 @@ class LifecycleService:
     - staged: In staging awaiting approval
     - downloading: Sent to qBittorrent
     - completed: Confirmed in qBittorrent
-    - failed: Max retries exceeded or error
+    - failed: The request cannot be searched (for example, no TMDB ID)
     """
 
     def __init__(self, db: AsyncSession):
