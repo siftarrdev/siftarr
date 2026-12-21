@@ -113,6 +113,7 @@ The old duplicated developer guide and stale product specification under `docs/`
 - SQLAlchemy engine/session setup
 - SQLite startup repair helpers used by container boot
 - app-side database readiness verification (does not create schema directly)
+- runs migrations without touching app logging, then VACUUMs SQLite when much of the file is free
 
 ### `app/siftarr/models/`
 
@@ -128,7 +129,7 @@ Database entities and enums.
 - `season.py` / `episode.py` — TV coverage and availability tracking
 - `staged_torrent.py` — staged torrent persistence; indexed on `request_id` and `status`; includes move tracking columns (`move_status`, `moved_path`, `move_error`, `moved_at`)
 - Staged rows also track direct-download handoffs, source release provenance, selection evidence, explicit overrides, target scope, and replacement links.
-- `activity_log.py` — activity/audit history; indexed on `event_type`
+- `activity_log.py` — activity/audit history; indexed on `event_type` and `(request_id, created_at)`
 - `stats_metrics.py` — immutable stats metric tables for selected release facts, rule outcomes, and timing events
 - `app_setting.py` — key-value store for runtime-configurable settings, generated API key, and Plex SSO claim metadata (persisted across restarts)
 - `_base.py` — declarative base
@@ -200,15 +201,15 @@ Business logic and integrations, organized into thematic subpackages:
 **`lifecycle/`** — Request/media lifecycle and state
 - `lifecycle_service.py` — request lifecycle status transitions (TV DOWNLOADING transitions can be scoped to a release title's episode coverage); 30s TTL stats cache
 - `activity_log_service.py` — activity/audit logging
-- `pending_queue_service.py` — retry pending queue management; supports optional `commit=False` for batched transactions
+- `pending_queue_service.py` — pending queue: retry times (daily, then weekly), orphan re-queueing, staged episode coverage; supports optional `commit=False` for batched transactions
 - `episode_derive.py` — canonical derivation functions for TV episode/season/request statuses
 - `episode_sync_service.py` — syncing episode availability from Overseerr and Plex
-- `download_completion_service.py` — completion detection via qBit torrent list matching; qBit-finished torrents stay active until targeted Plex checks confirm availability
-- `download_health_service.py` — strict client observations, suspended-time-aware stall warnings, and user-confirmed cooldown/recovery scoped to failed coverage; missing torrents are not completion evidence
+- `download_completion_service.py` — completion detection via qBit torrent list matching; qBit-finished torrents stay active until targeted Plex checks confirm availability, with throttled checks for finished torrents that left qBittorrent
+- `download_health_service.py` — strict client observations, suspended-time-aware stall warnings, and user-confirmed cooldown/recovery scoped to failed coverage; missing torrents are not completion evidence; finished, removed torrents that Plex lacks after 24 h become recoverable; recovery re-queues the request
 - `download_queue_service.py` — active download deletion/reset workflow: removes qBit torrent data, marks Siftarr torrent discarded, and returns affected movie/TV request state to pending
 - `qbit_move_service.py` — qBit move and retention service: selects eligible completed torrents (managed first, optional unmanaged fallback), computes safe destinations using Siftarr metadata then regex fallback, moves via qBittorrent `set_location(move=True)`, updates move tracking fields on managed torrents, performs retention cleanup (remove old completed torrents by seeding_time, keep files); called from scheduler's download-completion loop
-- `overseerr_sync_service.py` — best-effort lifecycle sync back to Overseerr (approves every linked Seerr request)
-- `request_link_service.py` — one local request per movie/show: finds the row for a media ID, links new Seerr requests, and reactivates denied/failed/completed rows
+- `overseerr_sync_service.py` — best-effort lifecycle sync back to Overseerr (approves every linked Seerr request; skips settled ones and backs off after failures)
+- `request_link_service.py` — one local request per movie/show: finds the row for a media ID, links new Seerr requests, reactivates denied/failed/completed rows, and resolves creation races against the one-active-row unique index
 - `unreleased_service.py` — unreleased content handling
 
 **`releases/`** — Release processing and staging

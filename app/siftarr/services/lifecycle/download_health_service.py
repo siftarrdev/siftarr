@@ -37,10 +37,12 @@ from app.siftarr.models.request import (
 from app.siftarr.models.season import Season
 from app.siftarr.models.staged_torrent import StagedTorrent
 from app.siftarr.services.integrations.qbittorrent_service import QbittorrentService
+from app.siftarr.services.lifecycle.download_completion_service import finished_torrent_ids
 from app.siftarr.services.lifecycle.episode_derive import (
     derive_request_status_from_episodes,
     derive_season_status,
 )
+from app.siftarr.services.lifecycle.pending_queue_service import PendingQueueService
 from app.siftarr.services.releases.release_disposition_service import ReleaseDispositionService
 from app.siftarr.services.releases.release_parser import cached_parse_release_coverage
 from app.siftarr.services.utils.torrent_identity import (
@@ -56,6 +58,13 @@ HEALTH_EVENT_WARNING = "download_health_warning"
 HEALTH_EVENT_RECOVERY_ELIGIBLE = "download_health_recovery_eligible"
 HEALTH_EVENT_MISSING = "download_health_missing"
 HEALTH_EVENT_RECOVERED = "download_health_recovered"
+
+# A finished torrent that left qBittorrent gets this long to show up in Plex.
+FINISHED_GONE_GRACE = timedelta(hours=24)
+FINISHED_GONE_REASON = "Finished and removed from qBittorrent, but not found in Plex"
+FINISHED_GONE_WAITING_REASON = "Finished and removed from qBittorrent; waiting for Plex"
+# The next search after a confirmed recovery; the operator can search sooner.
+RECOVERY_RETRY_HOURS = 1
 
 # qBittorrent states in these groups do not represent useful download work.
 # Time spent there is accumulated separately and removed when a torrent resumes.
@@ -517,7 +526,67 @@ class DownloadHealthService:
             .where(DownloadHealth.status.in_(HEALTH_PROBLEM_STATUSES))
             .order_by(DownloadHealth.recovery_eligible_at.desc(), DownloadHealth.warning_at.desc())
         )
-        return [self._serialize_attempt(row, now=observed_at) for row in result.scalars().all()]
+        attempts = list(result.scalars().all())
+        request_ids = {a.request_id for a in attempts if a.request_id is not None}
+        requests: dict[int, Request] = {}
+        if request_ids:
+            request_result = await self.db.execute(
+                select(Request)
+                .where(Request.id.in_(request_ids))
+                .options(selectinload(Request.seasons).selectinload(Season.episodes))
+            )
+            requests = {r.id: r for r in request_result.scalars().all()}
+        finished = await self._finished_gone_ids(attempts)
+
+        problems: list[dict[str, object]] = []
+        for attempt in attempts:
+            request = requests.get(attempt.request_id) if attempt.request_id else None
+            if request is not None and is_terminal_request_status(request.status):
+                continue
+            problem = self._serialize_attempt(attempt, now=observed_at)
+            if attempt.staged_torrent_id in finished and request is not None:
+                if self._media_available(request, attempt.title):
+                    continue
+                offered = self._grace_expired(attempt, observed_at)
+                problem["replacement_available"] = offered
+                problem["failure_reason"] = (
+                    FINISHED_GONE_REASON if offered else FINISHED_GONE_WAITING_REASON
+                )
+                problem["original_remains_in_qbit"] = False
+            problems.append(problem)
+        return problems
+
+    async def _finished_gone_ids(self, attempts: list[DownloadHealth]) -> set[int]:
+        """Return staged torrent IDs that finished and then left qBittorrent."""
+        return await finished_torrent_ids(
+            self.db,
+            {
+                a.staged_torrent_id: a.request_id
+                for a in attempts
+                if a.status == HEALTH_STATUS_MISSING and a.request_id is not None
+            },
+        )
+
+    @staticmethod
+    def _grace_expired(attempt: DownloadHealth, now: datetime) -> bool:
+        missing_since = _as_utc(attempt.missing_since)
+        return missing_since is not None and now - missing_since > FINISHED_GONE_GRACE
+
+    @classmethod
+    def _media_available(cls, request: Request, title: str) -> bool:
+        """Return whether the media of one torrent is already available."""
+        if str(getattr(request.media_type, "value", request.media_type)) != "tv":
+            return request.status == RequestStatus.COMPLETED
+        covered = [
+            episode
+            for season in request.seasons
+            for episode in season.episodes
+            if episode.episode_number
+            in cls._covered_episode_numbers(
+                title, season.season_number, {e.episode_number for e in season.episodes}
+            )
+        ]
+        return bool(covered) and all(e.status == RequestStatus.COMPLETED for e in covered)
 
     async def _record_disposition(
         self,
@@ -676,6 +745,13 @@ class DownloadHealthService:
                 "The attempt is no longer eligible after the current qBittorrent observation"
             )
 
+        finished_gone = attempt.staged_torrent_id in await self._finished_gone_ids([attempt])
+        if finished_gone:
+            if self._media_available(request, staged.title):
+                raise DownloadRecoveryNotEligible("The media is already available")
+            if not self._grace_expired(attempt, observed_at):
+                raise DownloadRecoveryNotEligible(FINISHED_GONE_WAITING_REASON)
+
         cooldown_until = await self._record_disposition(
             attempt,
             staged,
@@ -696,6 +772,12 @@ class DownloadHealthService:
         attempt.failure_reason = "Replacement review confirmed by operator"
 
         affected_coverage = self._reset_request_scope(request, staged.title)
+        await PendingQueueService(self.db).add_to_queue(
+            request.id,
+            retry_interval_hours=RECOVERY_RETRY_HOURS,
+            error_message=FINISHED_GONE_REASON if finished_gone else "Download recovery confirmed",
+            commit=False,
+        )
         await _add_health_event(
             self.db,
             attempt,
@@ -715,7 +797,7 @@ class DownloadHealthService:
             "disposition": disposition,
             "cooldown_until": cooldown_until.isoformat() if cooldown_until else None,
             "affected_coverage": affected_coverage,
-            "original_remains_in_qbit": True,
+            "original_remains_in_qbit": not finished_gone,
             "replacement_review_required": True,
             "replacement_review_url": review_url,
         }

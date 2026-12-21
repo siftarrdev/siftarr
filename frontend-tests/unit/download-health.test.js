@@ -35,6 +35,13 @@ describe('download health review', () => {
     expect(window.openRequestDetails).not.toHaveBeenCalled();
   });
 
+  it('does not promise that a removed torrent is still in qBittorrent', () => {
+    const reason = 'Finished and removed from qBittorrent, but not found in Plex';
+    renderDownloadHealth([{ ...problem, failure_reason: reason, original_remains_in_qbit: false }]);
+    expect(document.body.textContent).toContain(reason);
+    expect(document.body.textContent).not.toContain('remain in qBittorrent');
+  });
+
   it('opens the existing episode details after confirmed recovery without starting a search', async () => {
     renderDownloadHealth([problem]);
     window.confirm.mockReturnValue(true);

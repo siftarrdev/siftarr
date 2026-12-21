@@ -1,6 +1,8 @@
 """Best-effort Overseerr lifecycle sync helpers."""
 
 import logging
+import time
+from collections import OrderedDict
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +14,39 @@ from app.siftarr.services.lifecycle.activity_log_service import ActivityLogServi
 from app.siftarr.services.lifecycle.request_link_service import get_linked_overseerr_request_ids
 
 logger = logging.getLogger(__name__)
+
+# Reasons that the background poll repeats every cycle. They honour the backoff.
+_POLL_REASONS = frozenset({"qbit_present_evidence", "qbit_completion_evidence"})
+# A user action always checks Seerr, whatever the memo says.
+_USER_REASONS = frozenset({"staged_approval_qbit_sent"})
+_SETTLED_STATUSES = frozenset({"approved", "completed"})
+
+_SETTLED_TTL_SECONDS = 6 * 60 * 60
+_BACKOFF_INITIAL_SECONDS = 60
+_BACKOFF_MAX_SECONDS = 60 * 60
+_MEMO_MAX_SIZE = 1024
+
+# In-process memory, keyed by Seerr request ID.
+_settled_until: OrderedDict[int, float] = OrderedDict()
+_failures: OrderedDict[int, tuple[float, float]] = OrderedDict()  # (retry_at, delay)
+
+
+def reset_overseerr_approval_memo() -> None:
+    """Forget settled and failed Seerr requests."""
+    _settled_until.clear()
+    _failures.clear()
+
+
+def _remember[T](memo: OrderedDict[int, T], key: int, value: T) -> None:
+    memo[key] = value
+    memo.move_to_end(key)
+    while len(memo) > _MEMO_MAX_SIZE:
+        memo.popitem(last=False)
+
+
+def _mark_settled(overseerr_request_id: int) -> None:
+    _failures.pop(overseerr_request_id, None)
+    _remember(_settled_until, overseerr_request_id, time.monotonic() + _SETTLED_TTL_SECONDS)
 
 
 async def approve_overseerr_request_in_background(
@@ -43,7 +78,8 @@ async def approve_overseerr_request_best_effort(
     """Approve every linked Overseerr request without blocking local lifecycle work.
 
     One local request can fulfil several Seerr requests (for example separate
-    season requests), so each linked request is approved.
+    season requests), so each linked request is approved. Returns True when at
+    least one linked request is approved or completed in Seerr.
     """
     if request is None:
         return False
@@ -69,22 +105,37 @@ async def _approve_one(
     *,
     reason: str,
 ) -> bool:
+    """Approve one Seerr request unless it is already settled or backing off."""
+    user_initiated = reason in _USER_REASONS
+    if not user_initiated:
+        now = time.monotonic()
+        if _settled_until.get(overseerr_request_id, 0) > now:
+            return True
+        failure = _failures.get(overseerr_request_id)
+        if failure and reason in _POLL_REASONS and failure[0] > now:
+            return False
+
+    outcome = "failed"
     try:
-        approved = await service.approve_request(overseerr_request_id)
+        current = await service.get_request(overseerr_request_id)
+        status = service.normalize_request_status(current.get("status")) if current else None
+        if status in _SETTLED_STATUSES:
+            _mark_settled(overseerr_request_id)
+            return True
+        # Without a readable status, only a user action still tries to approve.
+        approved = (status is not None or user_initiated) and await service.approve_request(
+            overseerr_request_id
+        )
     except Exception:
         logger.exception(
             "Overseerr approval sync failed for request_id=%s overseerr_request_id=%s",
             request.id,
             overseerr_request_id,
         )
-        await ActivityLogService(db).log(
-            EventType.ERROR,
-            request_id=request.id,
-            details={"action": "overseerr_approve", "reason": reason, "status": "exception"},
-        )
-        return False
+        approved, outcome = False, "exception"
 
     if approved:
+        _mark_settled(overseerr_request_id)
         logger.info(
             "Overseerr approval synced for request_id=%s overseerr_request_id=%s (%s)",
             request.id,
@@ -98,14 +149,20 @@ async def _approve_one(
         )
         return True
 
+    previous = _failures.get(overseerr_request_id)
+    delay = min(previous[1] * 2, _BACKOFF_MAX_SECONDS) if previous else _BACKOFF_INITIAL_SECONDS
+    _settled_until.pop(overseerr_request_id, None)
+    _remember(_failures, overseerr_request_id, (time.monotonic() + delay, delay))
     logger.warning(
         "Overseerr approval sync was not accepted for request_id=%s overseerr_request_id=%s",
         request.id,
         overseerr_request_id,
     )
-    await ActivityLogService(db).log(
-        EventType.ERROR,
-        request_id=request.id,
-        details={"action": "overseerr_approve", "reason": reason, "status": "failed"},
-    )
+    # One row for the first failure. Repeats only reach the log.
+    if previous is None or user_initiated:
+        await ActivityLogService(db).log(
+            EventType.ERROR,
+            request_id=request.id,
+            details={"action": "overseerr_approve", "reason": reason, "status": outcome},
+        )
     return False

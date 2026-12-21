@@ -29,8 +29,12 @@ Choosing **Review replacement** requires confirmation and checks qBittorrent aga
 The action is refused if the torrent has resumed or completed, is suspended, or no
 longer belongs to an active request. It temporarily suppresses the failed release
 by default, resets only its affected coverage, and opens request details for manual
-review. Permanent rejection is also available. It does not start a replacement,
-delete the old torrent, remove downloaded files, or unzip anything.
+review. Permanent rejection is also available. The request is queued for a new
+search one hour later. Recovery does not delete the old torrent, remove downloaded
+files, or unzip anything.
+
+A torrent that finished and then left qBittorrent still gets a Plex check about every
+45 minutes. If Plex does not have the media after 24 hours, the same review is offered.
 
 Existing discarded rows are not blindly converted into permanent rejections during
 upgrade because historical bulk cleanup and rejection cannot always be distinguished.

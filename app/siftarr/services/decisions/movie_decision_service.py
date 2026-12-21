@@ -146,6 +146,7 @@ class MovieDecisionService:
             return {
                 "status": "pending",
                 "message": f"Search failed: {search_result.error}, added to pending queue",
+                "search_failed": True,
             }
 
         if search_result.releases:

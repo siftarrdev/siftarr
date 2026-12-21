@@ -15,6 +15,7 @@ from app.siftarr.routers import webhooks
 def webhook_app(monkeypatch):
     db = AsyncMock()
     db.add = MagicMock()
+    db.begin_nested = MagicMock(return_value=AsyncMock())
     result = MagicMock()
     result.scalar_one_or_none.return_value = None
     db.execute.return_value = result

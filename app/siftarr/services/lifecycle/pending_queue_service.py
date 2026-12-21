@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -6,6 +6,48 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.siftarr.models.episode import Episode
 from app.siftarr.models.request import MediaType, Request, RequestStatus
 from app.siftarr.models.season import Season
+from app.siftarr.models.staged_torrent import StagedTorrent
+from app.siftarr.services.releases.release_parser import cached_parse_release_coverage
+
+# Interval after the daily attempts run out. Siftarr never gives up.
+SLOW_RETRY_INTERVAL_HOURS = 24 * 7
+# A new or just-changed row may still be in its first search.
+_ORPHAN_GRACE = timedelta(minutes=10)
+
+
+async def get_staged_episode_ids(db: AsyncSession, request_id: int) -> set[int]:
+    """Return the episodes that a staged or approved torrent already covers."""
+    torrents = (
+        await db.execute(
+            select(StagedTorrent).where(
+                StagedTorrent.request_id == request_id,
+                StagedTorrent.status.in_(("staged", "approved")),
+            )
+        )
+    ).scalars()
+    episodes = (
+        await db.execute(
+            select(Episode, Season.season_number)
+            .join(Season, Season.id == Episode.season_id)
+            .where(Season.request_id == request_id)
+        )
+    ).all()
+    covered: set[int] = set()
+    for torrent in torrents:
+        coverage = cached_parse_release_coverage(torrent.title)
+        for episode, season_number in episodes:
+            if coverage.episode_number is not None:
+                if (season_number, episode.episode_number) == (
+                    coverage.season_number,
+                    coverage.episode_number,
+                ):
+                    covered.add(episode.id)
+            # A pack cannot hold an episode that aired after it was selected.
+            elif (coverage.is_complete_series or season_number in coverage.season_numbers) and (
+                episode.air_date is None or episode.air_date <= torrent.created_at.date()
+            ):
+                covered.add(episode.id)
+    return covered
 
 
 class PendingQueueService:
@@ -61,7 +103,7 @@ class PendingQueueService:
             select(Request)
             .where(Request.next_retry_at.is_not(None))
             .where(Request.next_retry_at <= now)
-            .order_by(Request.next_retry_at)
+            .order_by(Request.next_retry_at, Request.id)
         )
         return list(result.scalars().all())
 
@@ -94,15 +136,18 @@ class PendingQueueService:
         commit: bool = True,
     ) -> tuple[bool, bool]:
         """
-        Mark a retry as failed and check if max retries exceeded.
+        Count a failed attempt and schedule the next one.
+
+        After ``max_retries`` attempts the request stays pending and is retried
+        weekly. ``retry_count`` keeps growing.
 
         Args:
             request_id: The request ID
-            max_retries: Maximum number of retries before marking as failed
+            max_retries: Attempts at the normal interval
             commit: Whether to commit the transaction (caller may batch)
 
         Returns:
-            Tuple of (updated, max_exceeded)
+            Tuple of (updated, slowed_down)
         """
         result = await self.db.execute(
             select(Request)
@@ -114,32 +159,92 @@ class PendingQueueService:
             return False, False
 
         request.retry_count += 1
-
-        if request.retry_count >= max_retries:
-            if request.media_type == MediaType.TV:
-                # For TV, set remaining PENDING episodes to FAILED
-                # instead of setting request.status
-                episodes_result = await self.db.execute(
-                    select(Episode)
-                    .join(Season, Season.id == Episode.season_id)
-                    .where(Season.request_id == request.id)
-                    .where(Episode.status == RequestStatus.PENDING)
-                )
-                pending_eps = list(episodes_result.scalars().all())
-                for ep in pending_eps:
-                    ep.status = RequestStatus.FAILED
-            else:
-                request.status = RequestStatus.FAILED
-            request.next_retry_at = None
-            request.retry_count = 0
-            if commit:
-                await self.db.commit()
-            return True, True
+        slowed_down = request.retry_count >= max_retries
+        if slowed_down:
+            retry_interval_hours = SLOW_RETRY_INTERVAL_HOURS
+        # A search that raised can leave a movie in SEARCHING.
+        if request.status == RequestStatus.SEARCHING:
+            request.status = RequestStatus.PENDING
 
         request.next_retry_at = datetime.now(UTC) + timedelta(hours=retry_interval_hours)
         if commit:
             await self.db.commit()
-        return True, False
+        return True, slowed_down
+
+    async def queue_now(self, request_id: int, commit: bool = True) -> bool:
+        """Make a pending request due now. Other statuses are left alone."""
+        request = await self.db.get(Request, request_id)
+        if not request or request.status != RequestStatus.PENDING:
+            return False
+        request.next_retry_at = datetime.now(UTC)
+        if commit:
+            await self.db.commit()
+        return True
+
+    async def has_searchable_episodes(self, request_id: int) -> bool:
+        """Return whether a TV request has something left for a search to find.
+
+        A request without any synced episode counts as searchable.
+        """
+        episodes = list(
+            (
+                await self.db.execute(
+                    select(Episode)
+                    .join(Season, Season.id == Episode.season_id)
+                    .where(Season.request_id == request_id)
+                )
+            ).scalars()
+        )
+        if not episodes:
+            return True
+        staged = await get_staged_episode_ids(self.db, request_id)
+        today = date.today()
+        return any(
+            episode.status in (RequestStatus.PENDING, RequestStatus.SEARCHING)
+            and episode.id not in staged
+            and (episode.air_date is None or episode.air_date <= today)
+            for episode in episodes
+        )
+
+    async def queue_orphaned(self) -> int:
+        """Queue pending requests that have no retry time and would never be searched."""
+        now = datetime.now(UTC)
+        orphans = list(
+            (
+                await self.db.execute(
+                    select(Request).where(
+                        Request.status == RequestStatus.PENDING,
+                        Request.next_retry_at.is_(None),
+                        Request.updated_at <= now - _ORPHAN_GRACE,
+                    )
+                )
+            ).scalars()
+        )
+        queued = 0
+        for request in orphans:
+            stage_statuses = set(
+                (
+                    await self.db.execute(
+                        select(StagedTorrent.status).where(StagedTorrent.request_id == request.id)
+                    )
+                ).scalars()
+            )
+            delay = timedelta()
+            if request.media_type == MediaType.MOVIE:
+                # Awaiting approval.
+                if "staged" in stage_statuses:
+                    continue
+            else:
+                if not await self.has_searchable_episodes(request.id):
+                    continue
+                # Part of the show was just selected: wait a normal interval.
+                if stage_statuses & {"staged", "approved"}:
+                    delay = timedelta(hours=24)
+            request.next_retry_at = now + delay
+            queued += 1
+        if queued:
+            await self.db.commit()
+        return queued
 
     async def update_error(self, request_id: int, error_message: str, commit: bool = True) -> bool:
         """Update the last error message for a pending item.

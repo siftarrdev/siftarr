@@ -4,12 +4,20 @@ import json
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy import select
 
-from app.siftarr.services.admin.plex_polling_service import PlexPollingService
+from app.siftarr.models.activity_log import ActivityLog, EventType
+from app.siftarr.models.download_health import DownloadHealth
+from app.siftarr.models.request import RequestStatus
+from app.siftarr.services.admin.plex_polling_service import (
+    CheckRequestResult,
+    PlexPollingService,
+)
 from app.siftarr.services.integrations.qbittorrent_service import QbittorrentService
 from app.siftarr.services.lifecycle.download_completion_service import (
     DownloadCompletionService,
 )
+from tests.factories import make_request, make_staged_torrent
 
 
 def _rows_result(rows: list) -> MagicMock:
@@ -83,51 +91,6 @@ class TestDownloadCompletionService:
         service = DownloadCompletionService(mock_db, mock_qbit, mock_plex_polling)
         result = await service.check_downloading_requests()
         assert result == 0
-
-    @pytest.mark.asyncio
-    async def test_torrent_not_in_qbit_is_not_treated_as_done(
-        self, mock_db, mock_qbit, mock_plex_polling
-    ):
-        """A torrent not found in qBit cannot prove completion."""
-        from app.siftarr.models.request import MediaType, RequestStatus
-        from app.siftarr.services.admin.plex_polling_service import CheckRequestResult
-
-        torrent = MagicMock()
-        torrent.info_hash = None
-        torrent.id = 1
-        torrent.request_id = 10
-        torrent.title = "Test Movie 2020"
-        torrent.magnet_url = "magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709"
-
-        request = MagicMock()
-        request.id = 10
-        request.title = "Test Movie 2020"
-        request.media_type = MediaType.MOVIE
-        request.status = RequestStatus.DOWNLOADING
-
-        # Batch-fetch returns empty (torrent not found in qBit)
-        mock_qbit.get_all_active_torrents_or_raise = AsyncMock(return_value=[])
-
-        # Plex not found either
-        mock_plex_polling.check_completed_download_waiting_for_plex = AsyncMock(
-            return_value=CheckRequestResult(
-                request_id=10,
-                matched=False,
-                status_before=RequestStatus.DOWNLOADING,
-                status_after=RequestStatus.DOWNLOADING,
-            )
-        )
-
-        mock_db.execute.side_effect = [
-            _rows_result([(torrent, request)]),
-            _request_id_rows([]),
-        ]
-
-        service = DownloadCompletionService(mock_db, mock_qbit, mock_plex_polling)
-        result = await service.check_downloading_requests()
-        # Missing qBit evidence must not trigger a Plex check.
-        assert result == 0
-        mock_plex_polling.check_completed_download_waiting_for_plex.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_qbit_completed_uses_targeted_plex_wait_check_with_tv_coverage(
@@ -763,3 +726,79 @@ class TestDownloadCompletionService:
         details = json.loads(mock_db.add.call_args.args[0].details)
         assert details["done_torrents"][0]["qbit_progress"] == 1.0
         assert details["done_torrents"][0]["qbit_state"] == "stalledUP"
+
+
+class TestFinishedTorrentRemovedFromQbit:
+    """A finished torrent can leave qBittorrent before Plex reports the media."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_throttle(self):
+        DownloadCompletionService._next_gone_check_by_request_id.clear()
+        yield
+        DownloadCompletionService._next_gone_check_by_request_id.clear()
+
+    @staticmethod
+    async def _movie(db, *, evidence: str | None):
+        request = await make_request(db, status=RequestStatus.DOWNLOADING)
+        torrent = await make_staged_torrent(db, request, status="approved", info_hash="a" * 40)
+        if evidence == "health":
+            db.add(
+                DownloadHealth(
+                    staged_torrent_id=torrent.id,
+                    request_id=request.id,
+                    title=torrent.title,
+                    status="missing",
+                    last_progress=1.0,
+                )
+            )
+        elif evidence == "activity":
+            db.add(
+                ActivityLog(
+                    request_id=request.id,
+                    event_type=EventType.DOWNLOAD_COMPLETED.value,
+                    details=json.dumps({"done_torrents": [{"torrent_id": torrent.id}]}),
+                )
+            )
+        await db.commit()
+        return request
+
+    @staticmethod
+    def _service(db, *, available: bool):
+        qbit = AsyncMock(spec=QbittorrentService)
+        qbit.get_all_active_torrents_or_raise.return_value = []
+        plex_polling = AsyncMock(spec=PlexPollingService)
+        plex_polling.check_completed_download_waiting_for_plex.return_value = CheckRequestResult(
+            request_id=1,
+            available=available,
+            status_after=RequestStatus.COMPLETED if available else RequestStatus.DOWNLOADING,
+        )
+        return DownloadCompletionService(db, qbit, plex_polling), plex_polling
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("evidence", ["health", "activity"])
+    async def test_completes_when_plex_has_it(self, db, evidence):
+        await self._movie(db, evidence=evidence)
+        service, _plex = self._service(db, available=True)
+
+        assert await service.check_downloading_requests() == 1
+
+        logged = (await db.execute(select(ActivityLog.event_type))).scalars().all()
+        assert logged.count(EventType.DOWNLOAD_COMPLETED.value) == (evidence == "activity")
+
+    @pytest.mark.asyncio
+    async def test_without_evidence_is_not_complete(self, db):
+        await self._movie(db, evidence=None)
+        service, plex_polling = self._service(db, available=True)
+
+        assert await service.check_downloading_requests() == 0
+        plex_polling.check_completed_download_waiting_for_plex.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_plex_is_not_asked_again_on_the_next_cycle(self, db):
+        await self._movie(db, evidence="health")
+        service, plex_polling = self._service(db, available=False)
+
+        await service.check_downloading_requests()
+        await service.check_downloading_requests()
+
+        plex_polling.check_completed_download_waiting_for_plex.assert_awaited_once()

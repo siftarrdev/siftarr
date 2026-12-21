@@ -234,3 +234,64 @@ class TestDatabaseHelpers:
         assert any('revision: str = "f03b57417775"' in text for text in revisions)
         assert any('down_revision: str | None = "f03b57417775"' in text for text in revisions)
         assert any('revision: str = "a1b2c3d4e5f6"' in text for text in revisions)
+
+
+async def test_init_db_leaves_app_logging_enabled(tmp_path):
+    """Running migrations in the app process must not silence its loggers."""
+    import logging
+
+    from app.siftarr.database import init_db
+
+    app_logger = logging.getLogger("app.siftarr.services.lifecycle.lifecycle_service")
+    server_logger = logging.getLogger("uvicorn.error")
+    root = logging.getLogger()
+    previous_level = root.level
+    root.setLevel(logging.INFO)
+    try:
+        with patch(
+            "app.siftarr.database.get_settings",
+            return_value=SimpleNamespace(database_url=f"sqlite+aiosqlite:///{tmp_path}/log.db"),
+        ):
+            await init_db()
+
+        assert not app_logger.disabled
+        assert not server_logger.disabled
+        assert app_logger.isEnabledFor(logging.INFO)
+    finally:
+        root.setLevel(previous_level)
+
+
+def test_dedupe_migration_keeps_first_approval_row_and_other_rows(tmp_path):
+    path = tmp_path / "dedupe.db"
+    config = Config("alembic.ini")
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{path}")
+    config.attributes["configure_logger"] = False
+    command.upgrade(config, "e3f4a5b6c7d8")
+
+    failed = (
+        '{"action": "overseerr_approve", "reason": "qbit_present_evidence", "status": "failed"}'
+    )
+    ok = '{"action": "overseerr_approve", "reason": "qbit_present_evidence", "status": "ok"}'
+    rows = [
+        (1, 1, "error", failed),
+        (2, 1, "error", failed),  # repeat
+        (3, 2, "error", failed),  # other request
+        (4, 1, "request_status_changed", ok),
+        (5, 1, "request_status_changed", ok),  # repeat
+        (6, 1, "error", '{"action": "other"}'),
+        (7, 1, "error", '{"action": "other"}'),
+        (8, 1, "error", "not json overseerr_approve"),
+        (9, None, "error", None),
+    ]
+    with sqlite3.connect(path) as db:
+        db.executemany(
+            "INSERT INTO activity_logs (id, request_id, event_type, details, created_at) "
+            "VALUES (?, ?, ?, ?, '2026-12-01 00:00:00')",
+            rows,
+        )
+
+    command.upgrade(config, "head")
+
+    with sqlite3.connect(path) as db:
+        kept = [row[0] for row in db.execute("SELECT id FROM activity_logs ORDER BY id")]
+    assert kept == [1, 3, 4, 6, 7, 8, 9]

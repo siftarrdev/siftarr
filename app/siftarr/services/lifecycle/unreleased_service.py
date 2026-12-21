@@ -18,7 +18,7 @@ from app.siftarr.models.request import MediaType, Request, RequestStatus
 from app.siftarr.models.season import Season
 from app.siftarr.services.integrations.overseerr_service import OverseerrService
 from app.siftarr.services.lifecycle.episode_derive import (
-    derive_request_status_from_episodes,
+    apply_synced_request_status,
     unaired_undated_episodes,
 )
 from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
@@ -316,7 +316,7 @@ class UnreleasedEvaluator:
         if all_episodes:
             await self.db.flush()
         # Derive cached request status from episodes, even when nothing changed
-        request.status = derive_request_status_from_episodes(all_episodes)
+        apply_synced_request_status(request, all_episodes)
         await self.db.commit()
         return request.status
 

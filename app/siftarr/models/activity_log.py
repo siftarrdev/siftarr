@@ -27,7 +27,7 @@ class EventType(enum.StrEnum):
 class ActivityLog(Base):
     __tablename__ = "activity_logs"
     __table_args__ = (
-        Index("ix_activity_logs_request_id", "request_id"),
+        Index("ix_activity_logs_request_id_created_at", "request_id", "created_at"),
         Index("ix_activity_logs_created_at", "created_at"),
         Index("ix_activity_logs_event_type", "event_type"),
     )

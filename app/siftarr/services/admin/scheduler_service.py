@@ -2,19 +2,23 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import ceil
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
+from sqlalchemy import select
 
 from app.siftarr.config import get_settings, normalize_full_sync_time
+from app.siftarr.models.episode import Episode
 from app.siftarr.models.request import MediaType, Request, RequestStatus
+from app.siftarr.models.season import Season
 from app.siftarr.services.admin import settings_service
 from app.siftarr.services.admin.plex_polling_service import (
     PlexJobResult,
@@ -29,6 +33,7 @@ from app.siftarr.services.integrations.prowlarr_service import ProwlarrService
 from app.siftarr.services.integrations.qbittorrent_service import QbittorrentService
 from app.siftarr.services.lifecycle.download_completion_service import DownloadCompletionService
 from app.siftarr.services.lifecycle.download_health_service import DownloadHealthService
+from app.siftarr.services.lifecycle.episode_sync_service import EpisodeSyncService
 from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
 from app.siftarr.services.lifecycle.pending_queue_service import PendingQueueService
 from app.siftarr.services.lifecycle.qbit_move_service import QbitMoveResult, QbitMoveService
@@ -41,11 +46,19 @@ PLEX_RECENT_SCAN_JOB_NAME = "plex_recent_scan"
 PLEX_POLL_JOB_NAME = "plex_poll"
 MIN_TARGETED_PLEX_WAIT_SECONDS = 30
 MAX_TARGETED_PLEX_WAIT_SECONDS = 60
+RETRY_JOB_ID = "retry_pending"
+RETRY_STARTUP_DELAY = timedelta(minutes=2)
+# Keeps indexer load bounded; the rest waits for the next hourly run.
+MAX_ITEMS_PER_RETRY_RUN = 10
 
 
 def _parse_full_sync_time(value: str) -> tuple[int, int]:
     hour_str, minute_str = normalize_full_sync_time(value).split(":")
     return int(hour_str), int(minute_str)
+
+
+# The job runs every 30 s. Warn when a run gets close to that.
+SLOW_COMPLETION_RUN_SECONDS = 25
 
 
 @dataclass(frozen=True)
@@ -89,7 +102,7 @@ class SchedulerService:
     Background task scheduler using APScheduler.
 
     Jobs:
-    - Daily retry of pending queue items
+    - Hourly search of due pending queue items
     - Polling Overseerr for new approved requests
     """
 
@@ -105,6 +118,7 @@ class SchedulerService:
         self.scheduler: AsyncIOScheduler | None = None
         self._logger = logger or logging.getLogger(__name__)
         self._download_completion_lock = asyncio.Lock()
+        self._retry_lock = asyncio.Lock()
         self._plex_job_state_guard = asyncio.Lock()
         self._plex_job_state: dict[str, PlexJobState] = {
             PLEX_RECENT_SCAN_JOB_NAME: PlexJobState(),
@@ -134,19 +148,21 @@ class SchedulerService:
         request_id: int,
         error_message: str,
         runtime_settings: Any,
+        full_pass_runs: int = 1,
     ) -> None:
         await queue_service.update_error(request_id, error_message, commit=False)
-        _, max_exceeded = await queue_service.mark_retry_failed(
+        _, slowed_down = await queue_service.mark_retry_failed(
             request_id,
             retry_interval_hours=self._get_retry_interval_hours(runtime_settings),
-            max_retries=self._get_max_retry_attempts(runtime_settings),
+            # A large show stays on the normal interval until every episode had a turn.
+            max_retries=max(self._get_max_retry_attempts(runtime_settings), full_pass_runs),
             commit=False,
         )
         await queue_service.db.commit()
 
-        if max_exceeded:
-            self._logger.warning(
-                "Request %s exceeded retry limit and was marked failed: %s",
+        if slowed_down:
+            self._logger.info(
+                "Request %s is past its daily attempts and will be retried weekly: %s",
                 request_id,
                 error_message,
             )
@@ -299,10 +315,21 @@ class SchedulerService:
                 lock_owner=lock_owner,
             )
 
-    async def _process_pending_item(self, request: Request) -> None:
+    async def _process_pending_item(self, item: Request) -> None:
         """Process a single pending item."""
         logger = self._logger
         async with self.db_session_factory() as db:
+            # Reload: the request may have changed since the queue was read.
+            request = await db.get(Request, item.id)
+            if request is None or request.next_retry_at is None:
+                return
+            if request.status not in (RequestStatus.PENDING, RequestStatus.SEARCHING):
+                await PendingQueueService(db).remove_from_queue(request.id)
+                return
+            request_id = request.id
+            is_tv = request.media_type == MediaType.TV
+            attempts = request.retry_count
+
             logger.info(
                 "Processing pending request: request_id=%s title=%s media_type=%s",
                 request.id,
@@ -331,61 +358,120 @@ class SchedulerService:
                         "Year backfill failed for request_id=%s", request.id, exc_info=True
                     )
 
-            if request.media_type == MediaType.TV:
-                decision_service = TVDecisionService(db, prowlarr, qbittorrent)
-            else:
-                decision_service = MovieDecisionService(db, prowlarr, qbittorrent)
-
+            queue_service = PendingQueueService(db)
             try:
-                result = await decision_service.process_request(request.id)
-                queue_service = PendingQueueService(db)
-
-                if result["status"] in {"completed", "downloading", "staged"}:
-                    await queue_service.remove_from_queue(request.id, commit=False)
-                    await db.commit()
-                    logger.info(
-                        "Request %s completed retry successfully with status=%s",
-                        request.id,
-                        result["status"],
+                if is_tv:
+                    await self._sync_missing_episodes(db, request_id, runtime_settings)
+                    result = await TVDecisionService(db, prowlarr, qbittorrent).process_request(
+                        request_id, automatic=True
                     )
                 else:
-                    error_message = result.get("message", "Unknown error")
+                    result = await MovieDecisionService(db, prowlarr, qbittorrent).process_request(
+                        request_id
+                    )
+
+                await db.refresh(request)
+                if is_tv:
+                    # Staging part of a show must not drop the rest from the queue.
+                    finished = request.status not in (
+                        RequestStatus.PENDING,
+                        RequestStatus.SEARCHING,
+                    ) or not await queue_service.has_searchable_episodes(request_id)
+                else:
+                    finished = result["status"] in {"completed", "downloading", "staged"} or (
+                        request.status == RequestStatus.FAILED
+                    )
+
+                if finished:
+                    await queue_service.remove_from_queue(request_id)
+                    logger.info(
+                        "Request %s completed retry successfully with status=%s",
+                        request_id,
+                        result["status"],
+                    )
+                    return
+
+                interval = timedelta(hours=self._get_retry_interval_hours(runtime_settings))
+                if result.get("search_failed"):
+                    # No answer from the indexer is not an attempt.
+                    request.retry_count = attempts
+                    request.next_retry_at = self._current_time() + interval
+                    if request.status == RequestStatus.SEARCHING:
+                        request.status = RequestStatus.PENDING
+                    await db.commit()
+                elif result.get("selected_releases"):
+                    # Something was selected, so keep the normal interval for the rest.
+                    request.retry_count = attempts + 1
+                    request.next_retry_at = self._current_time() + interval
+                    await db.commit()
+                else:
+                    request.retry_count = attempts
+                    request.next_retry_at = self._current_time()
                     await self._handle_pending_retry_failure(
                         queue_service=queue_service,
-                        request_id=request.id,
-                        error_message=error_message,
+                        request_id=request_id,
+                        error_message=result.get("message", "Unknown error"),
                         runtime_settings=runtime_settings,
+                        full_pass_runs=result.get("full_pass_runs", 1),
                     )
             except Exception as e:
-                logger.error("Error processing request %s: %s", request.id, e)
-                queue_service = PendingQueueService(db)
+                logger.error("Error processing request %s: %s", request_id, e)
+                await db.rollback()
                 await self._handle_pending_retry_failure(
                     queue_service=queue_service,
-                    request_id=request.id,
+                    request_id=request_id,
                     error_message=str(e),
                     runtime_settings=runtime_settings,
                 )
 
-    async def _retry_ready_pending_items(self, *, log_summary: bool = False) -> int:
-        """Retry every pending item that is ready and return how many were found."""
+    async def _sync_missing_episodes(self, db, request_id: int, runtime_settings: Any) -> None:
+        """Sync a TV request that has no seasons yet, so the search has targets."""
+        if await db.scalar(select(Season.id).where(Season.request_id == request_id).limit(1)):
+            return
+        await EpisodeSyncService(
+            db,
+            overseerr=OverseerrService(settings=runtime_settings),
+            plex=PlexService(settings=runtime_settings),
+        ).sync_request(request_id)
+
+    async def _retry_ready_pending_items(self) -> int | None:
+        """Search the oldest due items. Returns None if a run is already in progress."""
         logger = self._logger
-        async with self.db_session_factory() as db:
-            pending_items = await PendingQueueService(db).get_ready_for_retry()
+        if self._retry_lock.locked():
+            logger.info("Pending queue run already in progress; skipping")
+            return None
+        async with self._retry_lock:
+            async with self.db_session_factory() as db:
+                queue_service = PendingQueueService(db)
+                await queue_service.queue_orphaned()
+                due = await queue_service.get_ready_for_retry()
 
-            if log_summary and pending_items:
-                logger.info("Daily pending queue retry: processing %s items", len(pending_items))
+            # Items that no longer need a search do not count against the limit.
+            searchable = (RequestStatus.PENDING, RequestStatus.SEARCHING)
+            items = [item for item in due if item.status in searchable]
+            for item in due:
+                if item.status not in searchable:
+                    await self._process_pending_item(item)
+            items = items[:MAX_ITEMS_PER_RETRY_RUN]
 
-            for item in pending_items:
+            if items:
+                logger.info("Pending queue run: processing %s of %s due", len(items), len(due))
+            for item in items:
                 try:
                     await self._process_pending_item(item)
                 except Exception as e:
                     logger.error("Error processing pending item %s: %s", item.id, e)
 
-            return len(pending_items)
+            return len(items)
 
     async def _retry_pending_jobs(self) -> None:
-        """Daily job to retry pending items."""
-        await self._retry_ready_pending_items(log_summary=True)
+        """Hourly job to search due pending items."""
+        await self._retry_ready_pending_items()
+
+    def request_retry_run(self) -> None:
+        """Bring the next queue run forward to now."""
+        if self.scheduler is not None:
+            self.scheduler.modify_job(RETRY_JOB_ID, next_run_time=self._current_time())
 
     async def _run_recent_plex_scan_job(self, *, trigger_source: str) -> PlexJobRunResult:
         """Run the recent Plex scan job."""
@@ -422,6 +508,15 @@ class SchedulerService:
             runner=run_scan,
         )
 
+    @staticmethod
+    async def _pending_episode_ids(db, request_id: int) -> set[int]:
+        result = await db.execute(
+            select(Episode.id)
+            .join(Season, Season.id == Episode.season_id)
+            .where(Season.request_id == request_id, Episode.status == RequestStatus.PENDING)
+        )
+        return set(result.scalars())
+
     async def _recheck_unreleased(self) -> None:
         """Re-evaluate TV requests whose release state may have changed."""
         logger = self._logger
@@ -437,9 +532,16 @@ class SchedulerService:
                 evaluator = UnreleasedEvaluator(db, overseerr)
                 queue_service = PendingQueueService(db)
                 for request in recheck_requests:
+                    was_unreleased = request.status == RequestStatus.UNRELEASED
+                    pending_before = await self._pending_episode_ids(db, request.id)
                     new_status = await evaluator.evaluate_and_apply(request)
-                    if new_status == RequestStatus.PENDING:
-                        await queue_service.add_to_queue(request.id)
+                    # Only newly released media is due now. Everything else keeps
+                    # its retry time and reason.
+                    if new_status == RequestStatus.PENDING and (
+                        was_unreleased
+                        or await self._pending_episode_ids(db, request.id) - pending_before
+                    ):
+                        await queue_service.queue_now(request.id)
                 logger.info("Rechecked %d TV release-state request(s)", len(recheck_requests))
         except Exception:
             logger.exception("Error during unreleased recheck")
@@ -451,6 +553,10 @@ class SchedulerService:
             logger.debug("DownloadCompletionService: previous run still in progress, skipping")
             return DownloadCompletionRunResult(status="locked")
         async with self._download_completion_lock:
+            # Phase timings, to find out why a run overruns its interval.
+            durations = {"observe": 0.0, "completion": 0.0, "move": 0.0}
+            phase = "observe"
+            run_started = phase_started = time.monotonic()
             try:
                 move_result = QbitMoveResult()
                 async with self.db_session_factory() as db:
@@ -464,6 +570,8 @@ class SchedulerService:
                         # Health observations must never prevent the existing
                         # completion and move workflow from running.
                         logger.warning("Download health observation failed", exc_info=True)
+                    now = time.monotonic()
+                    durations[phase], phase, phase_started = now - phase_started, "completion", now
                     service = DownloadCompletionService(db, qbittorrent, plex_polling)
                     completed = await service.check_downloading_requests()
                     if completed:
@@ -471,6 +579,8 @@ class SchedulerService:
                             "DownloadCompletionService: completed %d request(s) this cycle",
                             completed,
                         )
+                    now = time.monotonic()
+                    durations[phase], phase, phase_started = now - phase_started, "move", now
                     if getattr(runtime_settings, "qbittorrent_move_enabled", False):
                         move_result = await QbitMoveService(
                             db,
@@ -500,6 +610,18 @@ class SchedulerService:
                     errors=1,
                     error=str(exc) or exc.__class__.__name__,
                 )
+            finally:
+                now = time.monotonic()
+                durations[phase] = now - phase_started
+                if now - run_started > SLOW_COMPLETION_RUN_SECONDS:
+                    logger.warning(
+                        "Slow download completion run: %.1fs "
+                        "(health observe %.1fs, completion %.1fs, move %.1fs)",
+                        now - run_started,
+                        durations["observe"],
+                        durations["completion"],
+                        durations["move"],
+                    )
 
     async def trigger_download_completion_now(self) -> DownloadCompletionRunResult:
         """Manually run the guarded download completion and qBit move workflow."""
@@ -598,9 +720,10 @@ class SchedulerService:
 
         self.scheduler.add_job(
             self._retry_pending_jobs,
-            trigger=IntervalTrigger(hours=24),
-            id="retry_pending",
-            name="Retry pending queue items",
+            trigger=IntervalTrigger(hours=1),
+            id=RETRY_JOB_ID,
+            name="Search pending requests",
+            next_run_time=self._current_time() + RETRY_STARTUP_DELAY,
             replace_existing=True,
         )
 
@@ -670,12 +793,12 @@ class SchedulerService:
             self.scheduler = None
             logger.info("Background scheduler stopped")
 
-    async def trigger_retry_now(self) -> int:
+    async def trigger_retry_now(self) -> int | None:
         """
         Manually trigger retry of all ready pending items.
 
         Returns:
-            Number of items processed
+            Number of items processed, or None if a run is already in progress
         """
         return await self._retry_ready_pending_items()
 

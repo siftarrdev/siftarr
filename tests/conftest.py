@@ -20,6 +20,16 @@ def _clear_rule_engine_caches() -> None:
     clear_engine_caches()
 
 
+@pytest.fixture(autouse=True)
+def _reset_overseerr_approval_memo() -> None:
+    """Seerr request IDs repeat across tests, so forget approval state."""
+    from app.siftarr.services.lifecycle.overseerr_sync_service import (
+        reset_overseerr_approval_memo,
+    )
+
+    reset_overseerr_approval_memo()
+
+
 @pytest.fixture
 async def session_maker():
     """In-memory SQLite with the full schema; one shared connection across sessions."""

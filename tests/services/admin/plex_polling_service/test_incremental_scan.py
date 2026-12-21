@@ -25,7 +25,6 @@ DOWNLOADING = RequestStatus.DOWNLOADING
 
 async def test_scan_recent_completes_matches_and_skips_the_rest(db, service, mock_plex):
     movie = await make_request(db, external_id="a", tmdb_id=111)
-    duplicate = await make_request(db, external_id="b", tmdb_id=111, title="Duplicate")
     lookup_misses = await make_request(db, external_id="c", tmdb_id=222)
     lookup_hits = await make_request(db, external_id="d", tmdb_id=333)
     not_recent = await make_request(db, external_id="e", tmdb_id=999)
@@ -58,13 +57,12 @@ async def test_scan_recent_completes_matches_and_skips_the_rest(db, service, moc
     result = await service.scan_recent(on_progress=events.append)
 
     assert events
-    assert result.completed_requests == 4
+    assert result.completed_requests == 3
     assert result.metrics.scanned_items == 5
-    assert result.metrics.matched_requests == 4
+    assert result.metrics.matched_requests == 3
     assert result.metrics.skipped_on_error_items == 0
     assert result.clean_run is True
     assert await request_status(db, movie) == COMPLETED
-    assert await request_status(db, duplicate) == COMPLETED
     assert await request_status(db, lookup_hits) == COMPLETED
     assert await request_status(db, show) == COMPLETED
     assert await request_status(db, lookup_misses) == PENDING

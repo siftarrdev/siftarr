@@ -102,6 +102,8 @@ class ProwlarrSearchResult(BaseModel):
     releases: list[ProwlarrRelease]
     query_time_ms: int
     error: str | None = None
+    # True when a season sweep found nothing because a request failed.
+    failed: bool = False
     offset: int | None = None
     page_size: int | None = None
     page_count: int | None = None
@@ -666,6 +668,7 @@ class ProwlarrService:
         all_releases: list[ProwlarrRelease] = []
         pages_searched = 0
         hit_limit = False
+        request_error: str | None = None
         seen_release_keys: set[str] = set()
 
         logger.info(
@@ -755,6 +758,7 @@ class ProwlarrService:
                 break
 
             all_releases.extend(new_releases)
+            request_error = result.error
             if result.error or result.is_short_page:
                 reason = "error" if result.error else "short page"
                 await stop(f"Stopped season {season}: {reason} after {pages_searched} page(s).")
@@ -795,6 +799,7 @@ class ProwlarrService:
             releases=all_releases,
             query_time_ms=total_query_time_ms,
             error=None if all_releases else "No releases found",
+            failed=bool(request_error) and not all_releases,
             page_size=page_size,
             page_count=len(all_releases),
             source="prowlarr",

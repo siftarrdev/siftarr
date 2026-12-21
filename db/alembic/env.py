@@ -20,8 +20,9 @@ if configured_url == default_sqlalchemy_url or os.getenv("SIFTARR_DB_PATH"):
     sync_url = settings.database_url.replace("+aiosqlite", "")
     config.set_main_option("sqlalchemy.url", sync_url)
 
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+# The app sets "configure_logger" to False so migrations leave its logging alone.
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
