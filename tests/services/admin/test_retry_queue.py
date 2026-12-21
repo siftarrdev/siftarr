@@ -101,7 +101,11 @@ async def test_imported_request_is_queued_and_searched(monkeypatch, session_make
 async def test_run_is_capped_oldest_first_and_does_not_overlap(session_maker, db, searched):
     requests = [
         await make_request(
-            db, external_id=str(n), year=2024, next_retry_at=_now() - timedelta(minutes=n)
+            db,
+            external_id=str(n),
+            tmdb_id=n,
+            year=2024,
+            next_retry_at=_now() - timedelta(minutes=n),
         )
         for n in range(1, 13)
     ]
@@ -116,12 +120,14 @@ async def test_run_is_capped_oldest_first_and_does_not_overlap(session_maker, db
 
 async def test_orphaned_pending_requests_are_queued_unless_waiting_on_the_user(db):
     stale = {"updated_at": LONG_AGO}
-    movie = await make_request(db, external_id="1", **stale)
-    staged_movie = await make_request(db, external_id="2", **stale)
+    movie = await make_request(db, external_id="1", tmdb_id=1, **stale)
+    staged_movie = await make_request(db, external_id="2", tmdb_id=2, **stale)
     await make_staged_torrent(db, staged_movie)
-    show = await make_request(db, external_id="3", media_type=MediaType.TV, **stale)
+    show = await make_request(db, external_id="3", tmdb_id=3, media_type=MediaType.TV, **stale)
     await make_season(db, show, 1, episodes=2)
-    covered_show = await make_request(db, external_id="4", media_type=MediaType.TV, **stale)
+    covered_show = await make_request(
+        db, external_id="4", tmdb_id=4, media_type=MediaType.TV, **stale
+    )
     await make_season(db, covered_show, 1, episodes=2)
     await make_staged_torrent(db, covered_show, title="Example Show S01 1080p WEB-DL")
     await db.commit()
