@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.siftarr.models.activity_log import ActivityLog, EventType
+from app.siftarr.models.download_health import DownloadHealth
 from app.siftarr.models.request import (
     NON_TERMINAL_REQUEST_STATUSES,
     Request,
@@ -59,11 +60,55 @@ def download_completed_torrent_ids(details: str | None) -> set[int]:
     return torrent_ids
 
 
+def health_shows_finished(health: DownloadHealth) -> bool:
+    """Return whether stored observations prove the download finished."""
+    progress = parse_qbit_progress(health.last_progress)
+    return (
+        health.completed_at is not None
+        or health.qbit_completed_on is not None
+        or (progress is not None and progress >= 1.0)
+    )
+
+
+async def finished_torrent_ids(db: AsyncSession, torrents: dict[int, int]) -> set[int]:
+    """Return the torrents with durable proof that they finished downloading.
+
+    ``torrents`` maps staged torrent ID to request ID. A torrent that is only
+    missing from qBittorrent is not proof.
+    """
+    if not torrents:
+        return set()
+    health_rows = await db.execute(
+        select(DownloadHealth).where(DownloadHealth.staged_torrent_id.in_(set(torrents)))
+    )
+    finished = {
+        h.staged_torrent_id for h in health_rows.scalars().all() if health_shows_finished(h)
+    }
+    unproven_request_ids = {
+        request_id for torrent_id, request_id in torrents.items() if torrent_id not in finished
+    }
+    if unproven_request_ids:
+        entries = await db.execute(
+            select(ActivityLog.request_id, ActivityLog.details).where(
+                ActivityLog.request_id.in_(unproven_request_ids),
+                ActivityLog.event_type == EventType.DOWNLOAD_COMPLETED.value,
+            )
+        )
+        for _request_id, details in entries.all():
+            finished.update(download_completed_torrent_ids(details) & torrents.keys())
+    return finished
+
+
 class DownloadCompletionService:
     """Checks finished downloads and reconciles request availability via Plex."""
 
     _plex_error_backoff_until_by_request_id: dict[int, datetime] = {}
     _PLEX_ERROR_BACKOFF_SECONDS = 60
+    # Plex checks for finished torrents that qBittorrent no longer lists. These
+    # can stay approved for months, so check them rarely and a few at a time.
+    _next_gone_check_by_request_id: dict[int, datetime] = {}
+    _GONE_CHECK_INTERVAL = timedelta(minutes=45)
+    _GONE_CHECKS_PER_CYCLE = 5
 
     def __init__(
         self,
@@ -188,12 +233,14 @@ class DownloadCompletionService:
                     reason="qbit_present_evidence",
                 )
 
+        gone_request_map = await self._due_gone_torrents(request_map, qbit_evidence_by_torrent_id)
+
         completed = 0
         activity_log = ActivityLogService(self.db)
         ready_request_map: dict[int, tuple[Request, list[StagedTorrent], list[StagedTorrent]]] = {}
         for request_id, (request, torrents) in request_map.items():
             done_torrents = [t for t in torrents if t.id in done_torrent_ids]
-            if done_torrents:
+            if done_torrents or request_id in gone_request_map:
                 ready_request_map[request_id] = (request, torrents, done_torrents)
 
         if not ready_request_map:
@@ -226,11 +273,14 @@ class DownloadCompletionService:
                 request.title,
             )
 
-            await approve_overseerr_request_best_effort(
-                self.db,
-                request,
-                reason="qbit_completion_evidence",
-            )
+            # Gone torrents only get the Plex check: no Seerr approval and no
+            # second DOWNLOAD_COMPLETED entry.
+            if done_torrents:
+                await approve_overseerr_request_best_effort(
+                    self.db,
+                    request,
+                    reason="qbit_completion_evidence",
+                )
 
             existing_torrent_ids = completed_torrent_ids_by_request[request_id]
             newly_done_torrents = [t for t in done_torrents if t.id not in existing_torrent_ids]
@@ -262,7 +312,9 @@ class DownloadCompletionService:
                 reconcile_result = (
                     await self.plex_polling.check_completed_download_waiting_for_plex(
                         request,
-                        episode_keys=self._covered_episode_keys(request, done_torrents),
+                        episode_keys=self._covered_episode_keys(
+                            request, done_torrents + gone_request_map.get(request_id, [])
+                        ),
                     )
                 )
                 self._plex_error_backoff_until_by_request_id.pop(request_id, None)
@@ -304,6 +356,54 @@ class DownloadCompletionService:
 
         logger.info("DownloadCompletionService: completed %d request(s) this cycle", completed)
         return completed
+
+    async def _due_gone_torrents(
+        self,
+        request_map: dict[int, tuple[Request, list[StagedTorrent]]],
+        qbit_evidence_by_torrent_id: dict[int, dict[str, Any]],
+    ) -> dict[int, list[StagedTorrent]]:
+        """Pick finished torrents, gone from qBittorrent, that need a Plex check now."""
+        now = datetime.now(UTC)
+        never = datetime.min.replace(tzinfo=UTC)
+        next_check = self._next_gone_check_by_request_id
+        due: dict[int, list[StagedTorrent]] = {}
+        for request_id, (request, torrents) in request_map.items():
+            if next_check.get(request_id, never) > now:
+                continue
+            gone = [
+                t
+                for t in torrents
+                if not qbit_evidence_by_torrent_id[t.id]["qbit_found"]
+                and not self._already_available(request, t)
+            ]
+            if gone:
+                due[request_id] = gone
+        finished = await finished_torrent_ids(
+            self.db, {t.id: request_id for request_id, gone in due.items() for t in gone}
+        )
+
+        picked: dict[int, list[StagedTorrent]] = {}
+        # Longest waiting first, so the per-cycle limit cannot starve a request.
+        for request_id in sorted(due, key=lambda i: (next_check.get(i, never), i)):
+            proven = [t for t in due[request_id] if t.id in finished]
+            if proven:
+                if len(picked) >= self._GONE_CHECKS_PER_CYCLE:
+                    continue
+                picked[request_id] = proven
+            next_check[request_id] = now + self._GONE_CHECK_INTERVAL
+        return picked
+
+    def _already_available(self, request: Request, torrent: StagedTorrent) -> bool:
+        """Return whether every TV episode of a torrent is already completed."""
+        keys = self._covered_episode_keys(request, [torrent])
+        if not keys:
+            return False
+        return all(
+            episode.status == RequestStatus.COMPLETED
+            for season in request.seasons
+            for episode in season.episodes
+            if (season.season_number, episode.episode_number) in keys
+        )
 
     def _covered_episode_keys(
         self,

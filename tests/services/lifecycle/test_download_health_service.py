@@ -440,3 +440,67 @@ async def test_recovery_resets_all_covered_multi_episode_episodes_only(db, recov
     assert affected["episodes"] == ["S01E01", "S01E02", "S01E03"]
     assert staged_row.status == "replaced"
     qbit.delete_torrent.assert_not_called()
+
+
+async def _finished_and_gone(db: AsyncSession, health: DownloadHealth) -> None:
+    health.status = "missing"
+    health.last_progress = 1.0
+    health.missing_since = RECOVERY_NOW
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_finished_and_removed_movie_is_offered_after_a_day_and_requeued(
+    db, recovery_settings
+):
+    request = await make_request(db, status=RequestStatus.DOWNLOADING)
+    staged_row = await make_staged_torrent(db, request, status="approved", info_hash="a" * 40)
+    health = DownloadHealth(
+        staged_torrent_id=staged_row.id,
+        request_id=request.id,
+        title=staged_row.title,
+        info_hash="a" * 40,
+    )
+    db.add(health)
+    await _finished_and_gone(db, health)
+    qbit = DatabaseQbit([])
+    service = DownloadHealthService(db, cast(QbittorrentService, qbit))
+
+    early = RECOVERY_NOW + timedelta(hours=23)
+    [problem] = await service.list_problems(now=early)
+    assert problem["replacement_available"] is False
+    with pytest.raises(DownloadRecoveryNotEligible):
+        await service.recover(health.id, confirm=True, now=early)
+
+    late = RECOVERY_NOW + timedelta(hours=25)
+    [problem] = await service.list_problems(now=late)
+    assert problem["replacement_available"] is True
+    assert problem["failure_reason"] == (
+        "Finished and removed from qBittorrent, but not found in Plex"
+    )
+
+    await service.recover(health.id, confirm=True, now=late)
+
+    assert request.status == RequestStatus.PENDING
+    assert request.next_retry_at is not None
+    qbit.delete_torrent.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_finished_tv_torrent_with_available_episodes_is_not_a_problem(db, recovery_settings):
+    _request, _staged, health = await _recovery_rows(db, episode_count=2)
+    await _finished_and_gone(db, health)
+    first, second = (
+        (await db.execute(select(Episode).order_by(Episode.episode_number))).scalars().all()
+    )
+    service = DownloadHealthService(db, cast(QbittorrentService, DatabaseQbit([])))
+    late = RECOVERY_NOW + timedelta(hours=25)
+
+    # The torrent covers only E01, so E02 still downloading does not matter.
+    first.status = RequestStatus.COMPLETED
+    second.status = RequestStatus.DOWNLOADING
+    await db.commit()
+
+    assert await service.list_problems(now=late) == []
+    with pytest.raises(DownloadRecoveryNotEligible):
+        await service.recover(health.id, confirm=True, now=late)
