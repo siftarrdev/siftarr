@@ -234,3 +234,28 @@ class TestDatabaseHelpers:
         assert any('revision: str = "f03b57417775"' in text for text in revisions)
         assert any('down_revision: str | None = "f03b57417775"' in text for text in revisions)
         assert any('revision: str = "a1b2c3d4e5f6"' in text for text in revisions)
+
+
+async def test_init_db_leaves_app_logging_enabled(tmp_path):
+    """Running migrations in the app process must not silence its loggers."""
+    import logging
+
+    from app.siftarr.database import init_db
+
+    app_logger = logging.getLogger("app.siftarr.services.lifecycle.lifecycle_service")
+    server_logger = logging.getLogger("uvicorn.error")
+    root = logging.getLogger()
+    previous_level = root.level
+    root.setLevel(logging.INFO)
+    try:
+        with patch(
+            "app.siftarr.database.get_settings",
+            return_value=SimpleNamespace(database_url=f"sqlite+aiosqlite:///{tmp_path}/log.db"),
+        ):
+            await init_db()
+
+        assert not app_logger.disabled
+        assert not server_logger.disabled
+        assert app_logger.isEnabledFor(logging.INFO)
+    finally:
+        root.setLevel(previous_level)

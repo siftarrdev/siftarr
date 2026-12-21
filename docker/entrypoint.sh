@@ -22,7 +22,9 @@ export SIFTARR_DB_PATH="$DB_PATH"
 printf '[entrypoint] preparing sqlite database at %s\n' "$SIFTARR_DB_PATH"
 runuser -u appuser -- /app/.venv/bin/python -c "
 import asyncio
+import logging
 from app.siftarr.database import init_db
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s [%(name)s] %(message)s')
 asyncio.run(init_db())
 "
 

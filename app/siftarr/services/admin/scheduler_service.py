@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -46,6 +47,10 @@ MAX_TARGETED_PLEX_WAIT_SECONDS = 60
 def _parse_full_sync_time(value: str) -> tuple[int, int]:
     hour_str, minute_str = normalize_full_sync_time(value).split(":")
     return int(hour_str), int(minute_str)
+
+
+# The job runs every 30 s. Warn when a run gets close to that.
+SLOW_COMPLETION_RUN_SECONDS = 25
 
 
 @dataclass(frozen=True)
@@ -451,6 +456,10 @@ class SchedulerService:
             logger.debug("DownloadCompletionService: previous run still in progress, skipping")
             return DownloadCompletionRunResult(status="locked")
         async with self._download_completion_lock:
+            # Phase timings, to find out why a run overruns its interval.
+            durations = {"observe": 0.0, "completion": 0.0, "move": 0.0}
+            phase = "observe"
+            run_started = phase_started = time.monotonic()
             try:
                 move_result = QbitMoveResult()
                 async with self.db_session_factory() as db:
@@ -464,6 +473,8 @@ class SchedulerService:
                         # Health observations must never prevent the existing
                         # completion and move workflow from running.
                         logger.warning("Download health observation failed", exc_info=True)
+                    now = time.monotonic()
+                    durations[phase], phase, phase_started = now - phase_started, "completion", now
                     service = DownloadCompletionService(db, qbittorrent, plex_polling)
                     completed = await service.check_downloading_requests()
                     if completed:
@@ -471,6 +482,8 @@ class SchedulerService:
                             "DownloadCompletionService: completed %d request(s) this cycle",
                             completed,
                         )
+                    now = time.monotonic()
+                    durations[phase], phase, phase_started = now - phase_started, "move", now
                     if getattr(runtime_settings, "qbittorrent_move_enabled", False):
                         move_result = await QbitMoveService(
                             db,
@@ -500,6 +513,18 @@ class SchedulerService:
                     errors=1,
                     error=str(exc) or exc.__class__.__name__,
                 )
+            finally:
+                now = time.monotonic()
+                durations[phase] = now - phase_started
+                if now - run_started > SLOW_COMPLETION_RUN_SECONDS:
+                    logger.warning(
+                        "Slow download completion run: %.1fs "
+                        "(health observe %.1fs, completion %.1fs, move %.1fs)",
+                        now - run_started,
+                        durations["observe"],
+                        durations["completion"],
+                        durations["move"],
+                    )
 
     async def trigger_download_completion_now(self) -> DownloadCompletionRunResult:
         """Manually run the guarded download completion and qBit move workflow."""

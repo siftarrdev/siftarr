@@ -1,5 +1,10 @@
 """Database configuration and session management."""
 
+import logging
+import os
+import shutil
+import sqlite3
+import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
@@ -7,6 +12,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import event
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -17,6 +23,12 @@ from sqlalchemy.ext.asyncio import (
 from app.siftarr.config import get_settings
 
 ALEMBIC_INI_PATH = Path(__file__).resolve().parents[2] / "alembic.ini"
+
+# VACUUM only when free pages exceed both limits.
+VACUUM_MIN_FREE_BYTES = 100 * 1024 * 1024
+VACUUM_MIN_FREE_RATIO = 0.25
+
+logger = logging.getLogger(__name__)
 
 
 def _get_sync_sqlite_url(database_url: str) -> str:
@@ -103,7 +115,66 @@ def _run_alembic_upgrade_head(sync_url: str) -> None:
 
     config = Config(str(ALEMBIC_INI_PATH))
     config.set_main_option("sqlalchemy.url", sync_url)
+    config.attributes["configure_logger"] = False
     command.upgrade(config, "head")
+
+
+def _sqlite_temp_dir() -> str:
+    """Return the directory SQLite uses for the temporary copy made by VACUUM."""
+    candidates = (os.getenv("SQLITE_TMPDIR"), os.getenv("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp")
+    return next((path for path in candidates if path and os.path.isdir(path)), ".")
+
+
+def _vacuum_if_bloated(sync_url: str) -> None:
+    """Shrink the SQLite file when much of it is free pages. Never raises."""
+    path = make_url(sync_url).database
+    if not path or path == ":memory:":
+        return
+    try:
+        # Autocommit: VACUUM cannot run inside a transaction.
+        connection = sqlite3.connect(path, isolation_level=None)
+        try:
+            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+            pages = connection.execute("PRAGMA page_count").fetchone()[0]
+            free_pages = connection.execute("PRAGMA freelist_count").fetchone()[0]
+            free_bytes = free_pages * page_size
+            if free_bytes <= VACUUM_MIN_FREE_BYTES or free_pages <= pages * VACUUM_MIN_FREE_RATIO:
+                return
+
+            # VACUUM writes a temporary copy, then the same data to the journal or WAL.
+            live_bytes = (pages - free_pages) * page_size
+            db_dir = os.path.dirname(os.path.abspath(path))
+            temp_dir = _sqlite_temp_dir()
+            if (
+                shutil.disk_usage(db_dir).free < 2 * live_bytes
+                or shutil.disk_usage(temp_dir).free < live_bytes
+            ):
+                logger.warning(
+                    "Skipping SQLite VACUUM: need %d bytes free in %s and %d in %s",
+                    2 * live_bytes,
+                    db_dir,
+                    live_bytes,
+                    temp_dir,
+                )
+                return
+
+            size_before = os.path.getsize(path)
+            logger.info(
+                "SQLite VACUUM started: size=%d bytes, free=%d bytes", size_before, free_bytes
+            )
+            started = time.monotonic()
+            connection.execute("VACUUM")
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            logger.info(
+                "SQLite VACUUM finished in %.1fs: size %d -> %d bytes",
+                time.monotonic() - started,
+                size_before,
+                os.path.getsize(path),
+            )
+        finally:
+            connection.close()
+    except Exception:
+        logger.warning("SQLite VACUUM failed; continuing startup", exc_info=True)
 
 
 async def init_db() -> None:
@@ -120,3 +191,4 @@ async def init_db() -> None:
 
     sync_url = _get_sync_sqlite_url(database_url)
     _run_alembic_upgrade_head(sync_url)
+    _vacuum_if_bloated(sync_url)

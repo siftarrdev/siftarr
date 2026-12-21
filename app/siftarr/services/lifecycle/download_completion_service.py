@@ -112,7 +112,7 @@ class DownloadCompletionService:
             logger.debug("DownloadCompletionService: no active downloading torrents")
             return 0
 
-        logger.info("DownloadCompletionService: checking %d approved torrent(s)", len(rows))
+        logger.debug("DownloadCompletionService: checking %d approved torrent(s)", len(rows))
 
         # 2 & 3. Determine per-torrent qBit progress and which are "done"
         # Batch-fetch all qBittorrent torrents once for local matching
@@ -197,7 +197,7 @@ class DownloadCompletionService:
                 ready_request_map[request_id] = (request, torrents, done_torrents)
 
         if not ready_request_map:
-            logger.info("DownloadCompletionService: completed %d request(s) this cycle", completed)
+            logger.debug("DownloadCompletionService: completed %d request(s) this cycle", completed)
             return completed
 
         existing_download_completed_logs_result = await self.db.execute(
@@ -218,7 +218,7 @@ class DownloadCompletionService:
 
         for request_id, (request, torrents, done_torrents) in ready_request_map.items():
             # 4b. At least one torrent is done/missing – check Plex immediately.
-            logger.info(
+            logger.debug(
                 "DownloadCompletionService: %d/%d torrent(s) done for request_id=%s title=%s, checking Plex",
                 len(done_torrents),
                 len(torrents),
@@ -251,7 +251,7 @@ class DownloadCompletionService:
 
             backoff_until = self._plex_error_backoff_until_by_request_id.get(request_id)
             if backoff_until and backoff_until > datetime.now(UTC):
-                logger.info(
+                logger.debug(
                     "DownloadCompletionService: request_id=%s Plex check in transient-error backoff until %s",
                     request_id,
                     backoff_until.isoformat(),
@@ -290,7 +290,7 @@ class DownloadCompletionService:
                         reconcile_result.reason,
                     )
                 else:
-                    logger.info(
+                    logger.debug(
                         "DownloadCompletionService: request_id=%s not yet on Plex, will retry",
                         request_id,
                     )
@@ -302,7 +302,7 @@ class DownloadCompletionService:
                     "DownloadCompletionService: error checking Plex for request_id=%s", request_id
                 )
 
-        logger.info("DownloadCompletionService: completed %d request(s) this cycle", completed)
+        logger.debug("DownloadCompletionService: completed %d request(s) this cycle", completed)
         return completed
 
     def _covered_episode_keys(

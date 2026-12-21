@@ -230,6 +230,11 @@ def create_app() -> FastAPI:
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         """Global exception handler for unhandled errors."""
+        # No traceback here: Starlette re-raises and uvicorn logs it. Path only,
+        # because query strings can carry keys.
+        logging.getLogger(__name__).error(
+            "Unhandled %s on %s %s", type(exc).__name__, request.method, request.url.path
+        )
         return JSONResponse(
             status_code=500,
             content={"detail": "Internal server error"},

@@ -113,6 +113,7 @@ The old duplicated developer guide and stale product specification under `docs/`
 - SQLAlchemy engine/session setup
 - SQLite startup repair helpers used by container boot
 - app-side database readiness verification (does not create schema directly)
+- runs migrations without touching app logging
 
 ### `app/siftarr/models/`
 
