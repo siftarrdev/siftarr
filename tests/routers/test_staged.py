@@ -91,7 +91,11 @@ async def stage(
     n = next(_counter)
     if request is None:
         request = await make_request(
-            db, media_type=media_type, external_id=f"ext-{n}", status=request_status
+            db,
+            media_type=media_type,
+            external_id=f"ext-{n}",
+            tmdb_id=n,
+            status=request_status,
         )
     overrides = {
         "title": f"Release {n}",

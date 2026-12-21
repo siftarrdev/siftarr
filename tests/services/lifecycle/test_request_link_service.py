@@ -4,6 +4,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select, update
 
 from app.siftarr.models.episode import Episode
@@ -15,8 +16,12 @@ from app.siftarr.services.admin import settings_service
 from app.siftarr.services.lifecycle.overseerr_sync_service import (
     approve_overseerr_request_best_effort,
 )
-from app.siftarr.services.lifecycle.request_link_service import add_overseerr_link
-from tests.factories import make_episode, make_season
+from app.siftarr.services.lifecycle.request_link_service import (
+    add_overseerr_link,
+    create_request,
+)
+from app.siftarr.services.request_service import ensure_can_reactivate
+from tests.factories import make_episode, make_request, make_season
 
 
 @pytest.fixture
@@ -261,3 +266,37 @@ async def test_webhook_season_request_links_to_existing_show(session):
     assert await _links(session) == {279: show.id, 294: show.id}
     # The show is already active, so the new link must not start another search.
     assert background.tasks == []
+
+
+@pytest.mark.asyncio
+async def test_lost_creation_race_links_to_the_existing_row(session):
+    winner = await make_request(session, external_id="5", tmdb_id=5)
+    await session.commit()
+
+    row, created, _ = await create_request(
+        session,
+        RequestModel(
+            external_id="5-9",
+            media_type=MediaType.MOVIE,
+            tmdb_id=5,
+            title="Movie",
+            overseerr_request_id=9,
+        ),
+    )
+    await session.commit()
+
+    assert (row.id, created) == (winner.id, False)
+    assert len((await session.execute(select(RequestModel))).scalars().all()) == 1
+    link = (await session.execute(select(RequestOverseerrLink))).scalar_one()
+    assert (link.request_id, link.overseerr_request_id) == (winner.id, 9)
+
+
+@pytest.mark.asyncio
+async def test_denied_row_cannot_be_revived_beside_an_active_one(session):
+    denied = await make_request(session, external_id="6", tmdb_id=6, status=RequestStatus.DENIED)
+    await make_request(session, external_id="6-2", tmdb_id=6)
+
+    with pytest.raises(HTTPException) as error:
+        await ensure_can_reactivate(session, denied)
+
+    assert error.value.status_code == 409

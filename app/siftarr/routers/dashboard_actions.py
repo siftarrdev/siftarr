@@ -50,6 +50,7 @@ from app.siftarr.services.releases.release_validation_service import (
 from app.siftarr.services.releases.staging_service import StagingService
 from app.siftarr.services.request_service import (
     bulk_redirect_url,
+    ensure_can_reactivate,
     load_request_or_404,
     selection_redirect_url,
 )
@@ -326,6 +327,11 @@ async def bulk_request_action(
     requests = list(result.scalars().all())
 
     count = 0
+    if action == "search":
+        # Check all rows before any search starts.
+        for request in requests:
+            await ensure_can_reactivate(db, request)
+
     search_service = SearchService(db)
     for request in requests:
         if action == "search":
@@ -357,6 +363,7 @@ async def use_request_release(
 ) -> RedirectResponse | JSONResponse:
     """Stage or send a selected stored release for a request."""
     request = await load_request_or_404(db, request_id)
+    await ensure_can_reactivate(db, request)
 
     release_result = await db.execute(
         select(Release).where(Release.id == release_id, Release.request_id == request_id)
@@ -416,6 +423,7 @@ async def stage_individual_episode_releases(
 ) -> RedirectResponse | JSONResponse:
     """Stage the highest-scored stored release for each episode in a TV season."""
     request = await load_request_or_404(db, request_id)
+    await ensure_can_reactivate(db, request)
     if request.media_type != MediaType.TV:
         raise HTTPException(
             status_code=400, detail="Stage individual episodes is only available for TV requests"
@@ -587,6 +595,7 @@ async def use_manual_release(
 ) -> RedirectResponse | JSONResponse:
     """Persist and use an ad hoc manual-search release for a request."""
     request = await load_request_or_404(db, request_id)
+    await ensure_can_reactivate(db, request)
 
     publish_dt = None
     if publish_date:
@@ -717,13 +726,9 @@ async def mark_episode_available(
     if episode.status == RequestStatus.COMPLETED:
         raise HTTPException(status_code=400, detail="Episode is already completed")
 
+    request = await load_request_or_404(db, request_id)
+    await ensure_can_reactivate(db, request)
     episode.status = RequestStatus.COMPLETED
-
-    # Load request with seasons
-    req_result = await db.execute(select(RequestModel).where(RequestModel.id == request_id))
-    request = req_result.scalar_one_or_none()
-    if not request:
-        raise HTTPException(status_code=404, detail="Request not found")
     await _recalc_movie_status(db, request, season, refresh_episodes=True)
 
     activity_log = ActivityLogService(db)
@@ -756,6 +761,8 @@ async def mark_season_all_available(
         )
 
     await db.refresh(season, ["episodes"])
+    request = await load_request_or_404(db, request_id)
+    await ensure_can_reactivate(db, request)
 
     activity_log = ActivityLogService(db)
     for ep in season.episodes:
@@ -767,10 +774,6 @@ async def mark_season_all_available(
                 details={"episode_id": ep.id, "season_id": season_id},
             )
 
-    req_result = await db.execute(select(RequestModel).where(RequestModel.id == request_id))
-    request = req_result.scalar_one_or_none()
-    if not request:
-        raise HTTPException(status_code=404, detail="Request not found")
     await _recalc_movie_status(db, request, season)
 
     await db.commit()

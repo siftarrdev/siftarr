@@ -19,7 +19,11 @@ from app.siftarr.services.dashboard.dashboard_service import (
     serialize_tv_search_response,
 )
 from app.siftarr.services.dashboard.search_service import SearchService
-from app.siftarr.services.request_service import load_request_or_404, validate_tv_request
+from app.siftarr.services.request_service import (
+    ensure_can_reactivate,
+    load_request_or_404,
+    validate_tv_request,
+)
 from app.siftarr.services.utils.sse import sse_response
 
 logger = logging.getLogger(__name__)
@@ -65,6 +69,7 @@ async def _run_request_search_detached(
 ) -> dict:
     async with _stream_session(fallback_db) as db:
         request = await load_request_or_404(db, request_id)
+        await ensure_can_reactivate(db, request)
         service = SearchService(db)
         if request.media_type == MediaType.TV:
             result = await service.process_request_search(
@@ -129,6 +134,7 @@ async def _run_bulk_search_with_session(
     for req_id, loaded_request in request_items:
         try:
             request = loaded_request or await load_request_or_404(db, req_id or 0)
+            await ensure_can_reactivate(db, request)
             service = SearchService(db)
             result = await service.process_request_search(request)
             if commit_each:
@@ -162,6 +168,7 @@ async def _search_request_generator(request_id: int, db: AsyncSession, *, search
     _tv_search_cancel_events[request_id] = cancel_event
     try:
         request = await load_request_or_404(db, request_id)
+        await ensure_can_reactivate(db, request)
         progress_queue: asyncio.Queue[dict] = asyncio.Queue()
 
         async def progress_callback(payload: dict) -> None:
@@ -358,6 +365,7 @@ async def _tv_targeted_search_generator(
         yield serialize_sse(build_sse_progress("starting", percent=5))
         async with _stream_session(db) as session:
             request = await load_request_or_404(session, request_id)
+            await ensure_can_reactivate(session, request)
             validate_tv_request(request)
             yield serialize_sse(build_sse_progress("searching", percent=50))
             service = SearchService(session)

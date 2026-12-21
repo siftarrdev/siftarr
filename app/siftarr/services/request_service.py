@@ -19,6 +19,28 @@ async def load_request_or_404(db: AsyncSession, request_id: int) -> RequestModel
     return request
 
 
+async def ensure_can_reactivate(db: AsyncSession, request: RequestModel) -> None:
+    """Raise 409 if acting on a denied row would make a second active row."""
+    if request.status != RequestStatus.DENIED or request.tmdb_id is None:
+        return
+    result = await db.execute(
+        select(RequestModel.id)
+        .where(
+            RequestModel.media_type == request.media_type,
+            RequestModel.tmdb_id == request.tmdb_id,
+            RequestModel.status != RequestStatus.DENIED,
+            RequestModel.id != request.id,
+        )
+        .limit(1)
+    )
+    other_id = result.scalar_one_or_none()
+    if other_id is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Request #{other_id} for the same title is already active. Use that request.",
+        )
+
+
 def validate_tv_request(request: RequestModel) -> None:
     """Raise HTTPException 400 if the request is not a TV show."""
     if request.media_type != MediaType.TV:

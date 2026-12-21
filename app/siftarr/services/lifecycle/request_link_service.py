@@ -7,6 +7,7 @@ a duplicate.
 """
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.siftarr.models.activity_log import EventType
@@ -116,3 +117,51 @@ async def attach_overseerr_request(
         },
     )
     return reactivated
+
+
+async def link_to_media(
+    db: AsyncSession, request: Request, overseerr_request_id: int
+) -> tuple[Request, bool]:
+    """Attach a Seerr request, and follow the winner if another writer got there first.
+
+    Returns the linked row and whether it was reactivated.
+    """
+    media = (request.media_type, request.tmdb_id, request.tvdb_id)
+    try:
+        async with db.begin_nested():
+            return request, await attach_overseerr_request(db, request, overseerr_request_id)
+    except IntegrityError:
+        await db.refresh(request)
+        winner = await find_request_for_media(db, *media)
+        if overseerr_request_id in await linked_overseerr_request_ids(db):
+            return winner or request, False
+        if winner is None or winner.id == request.id:
+            raise
+        async with db.begin_nested():
+            return winner, await attach_overseerr_request(db, winner, overseerr_request_id)
+
+
+async def create_request(db: AsyncSession, request: Request) -> tuple[Request, bool, bool]:
+    """Insert a new request, or link to the row that another writer created.
+
+    Returns the row, whether it is new, and whether an old row was reactivated.
+    """
+    media = (request.media_type, request.tmdb_id, request.tvdb_id)
+    overseerr_request_id = request.overseerr_request_id
+    try:
+        async with db.begin_nested():
+            db.add(request)
+            await db.flush()
+            if overseerr_request_id:
+                await add_overseerr_link(db, request, overseerr_request_id)
+        return request, True, False
+    except IntegrityError:
+        existing = await find_request_for_media(db, *media)
+        if existing is None:
+            raise
+        if not overseerr_request_id or overseerr_request_id in await linked_overseerr_request_ids(
+            db
+        ):
+            return existing, False, False
+        existing, reactivated = await link_to_media(db, existing, overseerr_request_id)
+        return existing, False, reactivated

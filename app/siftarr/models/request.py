@@ -4,7 +4,7 @@ import enum
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, Index, Integer, String
+from sqlalchemy import DateTime, Index, Integer, String, text
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -103,6 +103,14 @@ class Request(Base):
         Index("ix_requests_media_type", "media_type"),
         Index("ix_requests_created_at", "created_at"),
         Index("ix_requests_next_retry_at", "next_retry_at"),
+        # One active row per movie or show.
+        Index(
+            "uq_requests_active_media",
+            "media_type",
+            "tmdb_id",
+            unique=True,
+            sqlite_where=text("tmdb_id IS NOT NULL AND status != 'DENIED'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
