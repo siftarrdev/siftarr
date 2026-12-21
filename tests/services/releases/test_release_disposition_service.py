@@ -30,7 +30,7 @@ def _release(*, info_hash=None):
 
 async def test_dispositions_are_durable_expiring_and_request_scoped(db):
     first = await make_request(db, external_id="a", title="Film")
-    second = await make_request(db, external_id="b", title="Film")
+    second = await make_request(db, external_id="b", tmdb_id=2, title="Film")
     service = ReleaseDispositionService(db)
     disposition = await service.record_rejection(
         first.id, _release(), media_type=first.media_type, reason="no"

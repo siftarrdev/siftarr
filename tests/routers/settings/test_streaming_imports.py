@@ -116,12 +116,22 @@ async def _activity_count(db) -> int:
 async def test_overseerr_import_marks_missing_upstream_linked_requests_denied(db):
     retry = datetime.now(UTC)
     await make_request(
-        db, external_id="10", overseerr_request_id=10, next_retry_at=retry, retry_count=2
+        db,
+        external_id="10",
+        tmdb_id=10,
+        overseerr_request_id=10,
+        next_retry_at=retry,
+        retry_count=2,
     )
     await make_request(
-        db, external_id="20", overseerr_request_id=20, next_retry_at=retry, retry_count=1
+        db,
+        external_id="20",
+        tmdb_id=20,
+        overseerr_request_id=20,
+        next_retry_at=retry,
+        retry_count=1,
     )
-    await make_request(db, external_id="30", next_retry_at=retry, retry_count=3)
+    await make_request(db, external_id="30", tmdb_id=30, next_retry_at=retry, retry_count=3)
     await db.commit()
 
     upstream = [{"id": 20, "status": "approved", "media": {"tmdbId": 20, "mediaType": "movie"}}]
@@ -164,7 +174,7 @@ async def test_overseerr_import_empty_upstream_response_cleans_linked_only(
     linked = await make_request(
         db, external_id="11", status=status, overseerr_request_id=11, next_retry_at=retry
     )
-    await make_request(db, external_id="12", next_retry_at=retry)
+    await make_request(db, external_id="12", tmdb_id=12, next_retry_at=retry)
     await db.commit()
 
     deleted = frozenset({11}) if upstream_deleted else frozenset()

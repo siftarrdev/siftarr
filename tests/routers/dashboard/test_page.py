@@ -111,9 +111,9 @@ async def test_downloading_and_staged_tabs_split_by_torrent_and_request_status(d
     derives back to PENDING mid-download. Staged rows stay even for PENDING/SEARCHING
     requests and for torrents with no request."""
     downloading = await make_request(
-        db, status=RequestStatus.DOWNLOADING, title="Downloading Movie", external_id="1"
+        db, status=RequestStatus.DOWNLOADING, title="Downloading Movie", external_id="1", tmdb_id=1
     )
-    finished = await make_request(db, status=C, title="Finished Movie", external_id="2")
+    finished = await make_request(db, status=C, title="Finished Movie", external_id="2", tmdb_id=2)
     tv_pending = await make_request(
         db, media_type=MediaType.TV, status=P, title="Mixed Show", external_id="3"
     )
@@ -121,7 +121,7 @@ async def test_downloading_and_staged_tabs_split_by_torrent_and_request_status(d
         db, media_type=MediaType.TV, status=S, title="Searching Show", external_id="4"
     )
     staged_movie = await make_request(
-        db, status=RequestStatus.STAGED, title="Staged Movie", external_id="5"
+        db, status=RequestStatus.STAGED, title="Staged Movie", external_id="5", tmdb_id=5
     )
     active = await make_staged_torrent(
         db, downloading, status="approved", title="Downloading Movie 2025"
@@ -173,7 +173,7 @@ async def test_downloading_tab_lists_every_bulk_approved_movie_with_move_status(
     torrents = []
     for n, title in enumerate(("First Bulk Movie", "Second Bulk Movie"), start=1):
         req = await make_request(
-            db, status=RequestStatus.DOWNLOADING, title=title, external_id=str(n)
+            db, status=RequestStatus.DOWNLOADING, title=title, external_id=str(n), tmdb_id=n
         )
         torrents.append(
             await make_staged_torrent(

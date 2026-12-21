@@ -22,9 +22,9 @@ from app.siftarr.services.integrations.prowlarr_service import ProwlarrService
 from app.siftarr.services.integrations.qbittorrent_service import QbittorrentService
 from app.siftarr.services.lifecycle.episode_sync_service import EpisodeSyncService
 from app.siftarr.services.lifecycle.request_link_service import (
-    add_overseerr_link,
-    attach_overseerr_request,
+    create_request,
     find_request_for_media,
+    link_to_media,
     linked_overseerr_request_ids,
 )
 from app.siftarr.services.lifecycle.unreleased_service import UnreleasedEvaluator
@@ -117,7 +117,9 @@ async def receive_overseerr_webhook(
             db, media_type, payload.media.tmdbid, payload.media.tvdbid
         )
         if existing_request is not None:
-            reactivated = await attach_overseerr_request(db, existing_request, payload.request.id)
+            existing_request, reactivated = await link_to_media(
+                db, existing_request, payload.request.id
+            )
             await db.commit()
             if reactivated:
                 background_tasks.add_task(process_request_background, existing_request.id)
@@ -162,12 +164,14 @@ async def receive_overseerr_webhook(
         overseerr_request_id=payload.request.id if payload.request else None,
         created_at=created_at,
     )
-    db.add(request)
-    await db.flush()
-    if payload.request and payload.request.id:
-        await add_overseerr_link(db, request, payload.request.id)
+    request, created, reactivated = await create_request(db, request)
     await db.commit()
     await db.refresh(request)
+    if not created:
+        # A concurrent webhook or sync created the row first.
+        if reactivated:
+            background_tasks.add_task(process_request_background, request.id)
+        return {"status": "linked", "request_id": request.id}
 
     # Queue background task to process request (placeholder for now)
     background_tasks.add_task(process_request_background, request.id)

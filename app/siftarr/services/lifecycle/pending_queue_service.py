@@ -1,12 +1,10 @@
 from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.siftarr.models.download_health import DownloadHealth
 from app.siftarr.models.episode import Episode
 from app.siftarr.models.request import MediaType, Request, RequestStatus
-from app.siftarr.models.search_history import SearchRun
 from app.siftarr.models.season import Season
 from app.siftarr.models.staged_torrent import StagedTorrent
 from app.siftarr.services.releases.release_parser import cached_parse_release_coverage
@@ -231,39 +229,22 @@ class PendingQueueService:
                     )
                 ).scalars()
             )
-            recovered = await self._awaits_replacement_review(request.id)
             delay = timedelta()
             if request.media_type == MediaType.MOVIE:
-                # Awaiting approval, or the user is picking a replacement by hand.
-                if "staged" in stage_statuses or recovered:
+                # Awaiting approval.
+                if "staged" in stage_statuses:
                     continue
             else:
                 if not await self.has_searchable_episodes(request.id):
                     continue
-                # Part of the show was just selected or recovered: wait a normal interval.
-                if recovered or stage_statuses & {"staged", "approved"}:
+                # Part of the show was just selected: wait a normal interval.
+                if stage_statuses & {"staged", "approved"}:
                     delay = timedelta(hours=24)
             request.next_retry_at = now + delay
             queued += 1
         if queued:
             await self.db.commit()
         return queued
-
-    async def _awaits_replacement_review(self, request_id: int) -> bool:
-        """Return whether a download recovery has had no search since."""
-        recovered_at = await self.db.scalar(
-            select(func.max(DownloadHealth.recovered_at)).where(
-                DownloadHealth.request_id == request_id
-            )
-        )
-        if recovered_at is None:
-            return False
-        later_run = await self.db.scalar(
-            select(SearchRun.id)
-            .where(SearchRun.request_id == request_id, SearchRun.started_at > recovered_at)
-            .limit(1)
-        )
-        return later_run is None
 
     async def update_error(self, request_id: int, error_message: str, commit: bool = True) -> bool:
         """Update the last error message for a pending item.

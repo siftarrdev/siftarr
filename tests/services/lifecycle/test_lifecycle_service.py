@@ -77,10 +77,10 @@ async def test_update_request_metadata_persists_changes(db):
 
 @pytest.mark.asyncio
 async def test_get_active_requests_and_by_status_filter_on_status(db):
-    searching = await make_request(db, external_id="1", status=S.SEARCHING)
-    pending = await make_request(db, external_id="2", status=S.PENDING)
-    await make_request(db, external_id="3", status=S.COMPLETED)
-    await make_request(db, external_id="4", status=S.DENIED)
+    searching = await make_request(db, external_id="1", tmdb_id=1, status=S.SEARCHING)
+    pending = await make_request(db, external_id="2", tmdb_id=2, status=S.PENDING)
+    await make_request(db, external_id="3", tmdb_id=3, status=S.COMPLETED)
+    await make_request(db, external_id="4", tmdb_id=4, status=S.DENIED)
     await db.commit()
     service = LifecycleService(db)
 

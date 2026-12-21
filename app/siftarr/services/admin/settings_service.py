@@ -31,10 +31,10 @@ from app.siftarr.services.integrations.plex_service import PlexService
 from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
 from app.siftarr.services.lifecycle.pending_queue_service import PendingQueueService
 from app.siftarr.services.lifecycle.request_link_service import (
-    add_overseerr_link,
-    attach_overseerr_request,
+    create_request,
     find_request_for_media,
     get_linked_overseerr_request_ids,
+    link_to_media,
     linked_overseerr_request_ids,
 )
 from app.siftarr.services.lifecycle.unreleased_service import evaluate_imported_request
@@ -1283,6 +1283,20 @@ async def import_overseerr_requests(
     new_tv_requests: list[RequestModel] = []
     imported_requests: list[RequestModel] = []
 
+    async def process_reactivated(row: RequestModel, prepared: PreparedOverseerrImport) -> None:
+        # Episode sync rewrites episode statuses, so only resync a row that was
+        # reactivated. An active show already tracks every season.
+        await evaluate_imported_request(
+            db,
+            overseerr_service,
+            row,
+            prefetched_media_details=prepared.media_details,
+            local_episodes=(),
+        )
+        imported_requests.append(row)
+        if prepared.media_type == MediaType.TV:
+            new_tv_requests.append(row)
+
     for index, prepared_request in enumerate(prepared_requests, start=1):
         try:
             if isinstance(prepared_request, BaseException):
@@ -1329,22 +1343,11 @@ async def import_overseerr_requests(
                 else None
             )
             if existing_request is not None and prepared.overseerr_request_id is not None:
-                reactivated = await attach_overseerr_request(
+                existing_request, reactivated = await link_to_media(
                     db, existing_request, prepared.overseerr_request_id
                 )
-                # Episode sync rewrites episode statuses, so only resync a row
-                # that was reactivated. An active show already tracks every season.
                 if reactivated:
-                    await evaluate_imported_request(
-                        db,
-                        overseerr_service,
-                        existing_request,
-                        prefetched_media_details=prepared.media_details,
-                        local_episodes=(),
-                    )
-                    imported_requests.append(existing_request)
-                    if prepared.media_type == MediaType.TV:
-                        new_tv_requests.append(existing_request)
+                    await process_reactivated(existing_request, prepared)
                 existing_request_ids.add(prepared.overseerr_request_id)
                 synced_count += 1
                 continue
@@ -1370,20 +1373,20 @@ async def import_overseerr_requests(
                 overseerr_request_id=prepared.overseerr_request_id,
                 created_at=prepared.created_at,
             )
-            db.add(new_request)
-            await db.flush()
-            if prepared.overseerr_request_id is not None:
-                await add_overseerr_link(db, new_request, prepared.overseerr_request_id)
-            await evaluate_imported_request(
-                db,
-                overseerr_service,
-                new_request,
-                prefetched_media_details=prepared.media_details,
-                local_episodes=(),
-            )
-            imported_requests.append(new_request)
-            if prepared.media_type == MediaType.TV:
-                new_tv_requests.append(new_request)
+            new_request, created, reactivated = await create_request(db, new_request)
+            if created:
+                await evaluate_imported_request(
+                    db,
+                    overseerr_service,
+                    new_request,
+                    prefetched_media_details=prepared.media_details,
+                    local_episodes=(),
+                )
+                imported_requests.append(new_request)
+                if prepared.media_type == MediaType.TV:
+                    new_tv_requests.append(new_request)
+            elif reactivated:
+                await process_reactivated(new_request, prepared)
             existing_external_ids.add(external_id)
             if prepared.overseerr_request_id is not None:
                 existing_request_ids.add(prepared.overseerr_request_id)

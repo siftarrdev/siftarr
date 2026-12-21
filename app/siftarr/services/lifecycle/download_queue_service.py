@@ -135,4 +135,6 @@ class DownloadQueueService:
                 ep.status = RequestStatus.PENDING
         for season in request.seasons:
             season.status = derive_season_status(list(season.episodes))
-        request.status = derive_request_status_from_episodes(all_episodes)
+        # Deleting a download must not bring back a denied request.
+        if request.status != RequestStatus.DENIED:
+            request.status = derive_request_status_from_episodes(all_episodes)

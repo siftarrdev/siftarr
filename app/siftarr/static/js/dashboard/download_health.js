@@ -27,6 +27,11 @@ function ageLabel(problem) {
   if (problem.age_hours === null || problem.age_hours === undefined) return 'Age unavailable';
   return `${Number(problem.age_hours).toFixed(1)}h without progress`;
 }
+function fileNote(problem) {
+  return problem?.original_remains_in_qbit === false
+    ? 'Siftarr deletes no torrent or files.'
+    : 'The original torrent and files remain in qBittorrent.';
+}
 function recoveryControl(problem) {
   if (!problem.replacement_available) {
     return '<span class="text-xs text-gray-500">Recovery is not currently eligible</span>';
@@ -65,7 +70,8 @@ export function renderDownloadHealth(problems, target = '[data-download-health]'
             ${recoveryControl(problem)}
           </div>
         </div>
-        <p class="mt-2 text-xs text-gray-500">The original torrent and files remain in qBittorrent. No replacement is started automatically.</p>
+        ${problem.failure_reason ? `<p class="mt-2 text-sm text-gray-300">${escapeHtml(problem.failure_reason)}</p>` : ''}
+        <p class="mt-2 text-xs text-gray-500">${fileNote(problem)} Recovery runs only after you confirm it, then queues a new search.</p>
       </article>`,
     )
     .join('');
@@ -97,10 +103,11 @@ export async function loadDownloadHealth(target = '[data-download-health]') {
 }
 export async function confirmDownloadHealthRecovery(attemptId, button) {
   const disposition = document.querySelector(`[data-health-disposition="${attemptId}"]`)?.value || 'cooldown';
+  const note = fileNote(healthProblems.get(attemptId));
   const message =
     disposition === 'permanent_rejection'
-      ? 'Permanently reject this exact failed release and review a replacement? The original torrent and files will remain in qBittorrent.'
-      : 'Confirm replacement review for this exact failed release? The original torrent and files will remain in qBittorrent.';
+      ? `Permanently reject this exact failed release and review a replacement? ${note}`
+      : `Confirm replacement review for this exact failed release? ${note}`;
   if (!window.confirm(message)) return;
   if (button) button.setAttribute('disabled', 'true');
   try {
