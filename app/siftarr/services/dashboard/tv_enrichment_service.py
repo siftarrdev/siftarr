@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from fastapi import BackgroundTasks
@@ -21,8 +21,11 @@ from app.siftarr.services.dashboard.tv_details_service import (
     count_request_episode_states,
     load_tv_seasons_with_episodes,
 )
-from app.siftarr.services.lifecycle.download_health_service import DownloadHealthService
-from app.siftarr.services.releases.release_parser import cached_parse_release_coverage
+from app.siftarr.services.releases.release_parser import (
+    aired_after,
+    cached_parse_release_coverage,
+    title_covers_episode,
+)
 from app.siftarr.services.releases.release_serializers import (
     apply_known_season_metadata,
     scope_to_episode_set,
@@ -37,6 +40,8 @@ EPISODE_SEARCH_MODE = "episode"
 # A search still "running" after this long was interrupted, e.g. by a restart.
 _STALE_SEARCH_AFTER = timedelta(minutes=15)
 _DEAD_QBIT_STATES = ("error", "missingFiles")
+# A torrent overlay never repaints these: on Plex already, or not aired yet.
+_NOT_OVERLAID = (RequestStatus.COMPLETED, RequestStatus.UNRELEASED)
 
 
 async def live_approved_torrents(
@@ -60,33 +65,54 @@ async def live_approved_torrents(
     return [t for t in approved if t.get("id") not in dead]
 
 
+def _torrent_covers_episode(
+    torrent: dict[str, object],
+    season_number: int,
+    episode_number: int,
+    known_season_numbers: list[int] | None,
+    air_date: date | None,
+    *,
+    unresolved: bool,
+) -> bool:
+    """Return whether a serialized torrent covers an episode.
+
+    ``unresolved`` is the answer when neither title nor scope says what it holds.
+    """
+    title = torrent.get("title")
+    if isinstance(title, str) and cached_parse_release_coverage(title).episode_number is not None:
+        return title_covers_episode(title, season_number, episode_number)
+    episode_set = scope_to_episode_set(torrent.get("target_scope"), known_season_numbers)
+    if not episode_set:
+        return unresolved
+    if (season_number, episode_number) in episode_set:
+        return True
+    created_at = torrent.get("created_at")
+    grabbed_on = datetime.fromisoformat(created_at).date() if isinstance(created_at, str) else None
+    return (season_number, None) in episode_set and not aired_after(air_date, grabbed_on)
+
+
 def approved_covers_episode(
     torrents: list[dict[str, object]],
     season_number: int,
     episode_number: int,
     known_season_numbers: list[int],
+    air_date: date | None = None,
 ) -> bool:
     """Return whether an approved torrent is known to contain this episode.
 
     Unlike the staged overlay, an unresolved scope covers nothing.
     """
-    for torrent in torrents:
-        title = torrent.get("title")
-        if isinstance(title, str):
-            coverage = cached_parse_release_coverage(title)
-            if coverage.episode_number is not None:
-                # Multi-episode releases have a season-pack scope; read the numbers.
-                if coverage.season_number == season_number and (
-                    episode_number
-                    in DownloadHealthService.episode_numbers_from_title(title, season_number)
-                    | {coverage.episode_number}
-                ):
-                    return True
-                continue
-        episode_set = scope_to_episode_set(torrent.get("target_scope"), known_season_numbers)
-        if (season_number, episode_number) in episode_set or (season_number, None) in episode_set:
-            return True
-    return False
+    return any(
+        _torrent_covers_episode(
+            torrent,
+            season_number,
+            episode_number,
+            known_season_numbers,
+            air_date,
+            unresolved=False,
+        )
+        for torrent in torrents
+    )
 
 
 def _serialize_last_search(run: Any) -> dict[str, object]:
@@ -157,12 +183,13 @@ class TVEnrichmentService:
             downloading_episode_numbers = {
                 ep.episode_number
                 for ep in season_episodes
-                if ep.status != RequestStatus.COMPLETED
+                if ep.status not in _NOT_OVERLAID
                 and approved_covers_episode(
                     approved_torrents,
                     season.season_number,
                     ep.episode_number,
                     known_season_numbers,
+                    ep.air_date,
                 )
             }
             # Plex availability outranks the staging overlay. A staged
@@ -173,13 +200,14 @@ class TVEnrichmentService:
             staged_episode_numbers = {
                 ep.episode_number
                 for ep in season_episodes
-                if ep.status != RequestStatus.COMPLETED
+                if ep.status not in _NOT_OVERLAID
                 and ep.episode_number not in downloading_episode_numbers
                 and self._episode_has_staged_scope(
                     season.season_number,
                     ep.episode_number,
                     staged_overlay_torrents,
                     known_season_numbers,
+                    ep.air_date,
                 )
             }
             staged_count = len(staged_episode_numbers)
@@ -290,20 +318,21 @@ class TVEnrichmentService:
         episode_number: int,
         active_staged_torrents: list[dict[str, object]],
         known_season_numbers: list[int] | None = None,
+        air_date: date | None = None,
     ) -> bool:
-        for staged in active_staged_torrents:
-            scope = staged.get("target_scope")
-            if not isinstance(scope, Mapping):
-                continue
-            episode_set = scope_to_episode_set(scope, known_season_numbers)
-            if not episode_set:
-                return True  # Conservative: unresolved scope covers everything
-            # Match exact episode or full-season coverage (None wildcard)
-            if (season_number, episode_number) in episode_set:
-                return True
-            if (season_number, None) in episode_set:
-                return True
-        return False
+        # Conservative: an unresolved scope covers everything.
+        return any(
+            _torrent_covers_episode(
+                staged,
+                season_number,
+                episode_number,
+                known_season_numbers,
+                air_date,
+                unresolved=True,
+            )
+            for staged in active_staged_torrents
+            if isinstance(staged.get("target_scope"), Mapping)
+        )
 
     def _apply_known_tv_release_metadata(
         self,

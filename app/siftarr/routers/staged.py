@@ -25,7 +25,7 @@ from app.siftarr.models.request import (
     RequestStatus,
     is_terminal_request_status,
 )
-from app.siftarr.models.staged_torrent import StagedTorrent
+from app.siftarr.models.staged_torrent import STAGED_STATUS_STAGED, StagedTorrent
 from app.siftarr.routers._responses import (
     finalize_action_response,
     safe_local_redirect_url,
@@ -602,8 +602,16 @@ async def _mark_torrent_approved_after_qbit(
         )
 
 
-async def _discard_torrent(torrent: StagedTorrent, db: AsyncSession) -> bool:
-    # Snapshot paths before any commit that might expire the torrent object
+def _not_staged_error(torrent: StagedTorrent, verb: str) -> str | None:
+    if torrent.status == STAGED_STATUS_STAGED:
+        return None
+    return f"Only staged torrents can be {verb}; this one is {torrent.status}."
+
+
+async def _discard_torrent(torrent: StagedTorrent, db: AsyncSession) -> tuple[str, str]:
+    """Discard without committing; return the files to delete after the commit."""
+    if error := _not_staged_error(torrent, "discarded"):
+        raise HTTPException(status_code=400, detail=error)
     torrent_path = torrent.torrent_path
     json_path = torrent.json_path
     request: Request | None = None
@@ -621,7 +629,10 @@ async def _discard_torrent(torrent: StagedTorrent, db: AsyncSession) -> bool:
                 )
             if request.status == RequestStatus.STAGED:
                 lifecycle_service = LifecycleService(db)
-                await lifecycle_service.transition(torrent.request_id, RequestStatus.PENDING)
+                if request.media_type != MediaType.TV:
+                    await lifecycle_service.transition(
+                        torrent.request_id, RequestStatus.PENDING, commit=False
+                    )
 
             if isinstance(request, Request):
                 await ReleaseDispositionService(db).record_rejection(
@@ -638,11 +649,11 @@ async def _discard_torrent(torrent: StagedTorrent, db: AsyncSession) -> bool:
                 )
 
     torrent.status = "discarded"
+    if request:
+        await LifecycleService(db).release_episodes(request.id, [torrent.title])
     log_manual_discard_decision(request=request, rejected_torrent=torrent)
 
-    _delete_staging_files([(torrent_path, json_path)])
-
-    return True
+    return torrent_path, json_path
 
 
 async def _reconcile_request_via_plex(
@@ -704,6 +715,8 @@ async def approve_staged_torrent(
 
     if not torrent:
         raise HTTPException(status_code=404, detail="Staged torrent not found")
+    if error := _not_staged_error(torrent, "approved"):
+        raise HTTPException(status_code=400, detail=error)
 
     request = None
     if torrent.request_id is not None:
@@ -774,8 +787,9 @@ async def discard_staged_torrent(
     if not torrent:
         raise HTTPException(status_code=404, detail="Staged torrent not found")
 
-    await _discard_torrent(torrent, db)
+    paths = await _discard_torrent(torrent, db)
     await db.commit()
+    _delete_staging_files([paths])
 
     return finalize_action_response(
         http_request,
@@ -862,6 +876,10 @@ async def bulk_staged_action(
         )
         pending_warnings: list[dict[str, Any]] = []
         for torrent in torrents:
+            if error := _not_staged_error(torrent, "approved"):
+                failed.append({"id": torrent.id, "title": torrent.title, "error": error})
+        torrents = [t for t in torrents if t.status == STAGED_STATUS_STAGED]
+        for torrent in torrents:
             request, rules_selected_torrent, category = await _load_approval_context(torrent, db)
             warnings = await _approval_warnings(db, torrent, request)
             for warning in warnings:
@@ -924,12 +942,28 @@ async def bulk_staged_action(
             )
             processed += 1
     else:
-        for torrent in torrents:
-            success = await _discard_torrent(torrent, db)
-            if success:
-                processed += 1
-            else:
-                failed.append({"id": torrent.id, "title": torrent.title})
+        # One transaction per item: a failure rolls back only that item, and
+        # files go only after their row is committed.
+        for torrent_id, title in [(t.id, t.title) for t in torrents]:
+            try:
+                torrent = await db.get(StagedTorrent, torrent_id)
+                if torrent is None:
+                    continue
+                paths = await _discard_torrent(torrent, db)
+                await db.commit()
+            except Exception as exc:
+                await db.rollback()
+                logger.warning(
+                    "Staged bulk discard failed torrent_id=%s title=%r",
+                    torrent_id,
+                    title,
+                    exc_info=True,
+                )
+                error = exc.detail if isinstance(exc, HTTPException) else "Discard failed"
+                failed.append({"id": torrent_id, "title": title, "error": error})
+                continue
+            _delete_staging_files([paths])
+            processed += 1
 
     await db.commit()
     if action == "approve":
@@ -938,7 +972,8 @@ async def bulk_staged_action(
     message = f"{action_label} {processed} staged torrent(s)."
     if failed:
         message = f"{message} Failed {len(failed)}: " + ", ".join(
-            f"#{item['id']} {item['title']}" for item in failed
+            f"#{item['id']} {item['title']}" + (f" ({item['error']})" if item.get("error") else "")
+            for item in failed
         )
     if wants_json(http_request):
         return JSONResponse(
@@ -1059,6 +1094,11 @@ async def replace_staged_torrent(
     old_torrent.replacement_reason = reason
 
     new_torrent.replaces_id = old_torrent.id
+    await LifecycleService(db).release_episodes(
+        request.id,
+        [old_torrent.title],
+        statuses=(RequestStatus.STAGED, RequestStatus.DOWNLOADING),
+    )
 
     await db.commit()
     _delete_staging_files(cleanup_paths)

@@ -177,7 +177,12 @@ class TestParseReleaseCoverage:
             ("Movie.4K.Bluray", {"type": "unknown"}),
             (
                 "Show.S01E01-E03.1080p",
-                {"type": "multi_episode_pack", "season_number": 1, "first_episode_number": 1},
+                {
+                    "type": "multi_episode_pack",
+                    "season_number": 1,
+                    "first_episode_number": 1,
+                    "episode_numbers": [1, 2, 3],
+                },
             ),
         ],
         ids=["single-episode", "multi-season", "complete-series", "unknown", "multi-episode"],

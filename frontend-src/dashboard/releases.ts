@@ -344,16 +344,19 @@ export function renderReleaseCard(release, requestId, options = {}) {
     actionHtml =
       '<div class="ml-auto flex items-center gap-1.5 shrink-0">' +
       renderIconAction('stage', 'Already staged for review', '', true) +
-      renderIconAction(
-        'approve',
-        'Approve and download now',
-        ' onclick="inlineStagedAction(\'/staged/' + stagedId + '/approve\', this)"',
-      ) +
-      renderIconAction(
-        'reject',
-        'Reject staged release',
-        ' onclick="inlineStagedAction(\'/staged/' + stagedId + '/discard\', this)"',
-      ) +
+      // An approved torrent is downloading: it can no longer be approved or rejected.
+      (activeStagedTorrent.status === 'approved'
+        ? ''
+        : renderIconAction(
+            'approve',
+            'Approve and download now',
+            ' onclick="inlineStagedAction(\'/staged/' + stagedId + '/approve\', this)"',
+          ) +
+          renderIconAction(
+            'reject',
+            'Reject staged release',
+            ' onclick="inlineStagedAction(\'/staged/' + stagedId + '/discard\', this)"',
+          )) +
       '</div>';
   } else {
     const stageLabel = !window.siftarrStagingModeEnabled
@@ -954,7 +957,7 @@ export function formatLastSearchNote(lastSearch) {
   return 'Searched' + when + ', ' + count + ' result' + (count === 1 ? '' : 's') + nonePassed;
 }
 
-function seasonCountsText(requestId, season) {
+function seasonCountsText(requestId, season, { separator = ', ', omit = [] } = {}) {
   const counts = {};
   (season.episodes || []).forEach(function (ep) {
     const key = episodeDisplayStatus(
@@ -964,9 +967,20 @@ function seasonCountsText(requestId, season) {
     counts[key] = (counts[key] || 0) + 1;
   });
   return Object.keys(EPISODE_STATUS)
-    .filter((key) => counts[key])
+    .filter((key) => counts[key] && !omit.includes(key))
     .map((key) => counts[key] + ' ' + EPISODE_STATUS[key][0].toLowerCase())
-    .join(', ');
+    .join(separator);
+}
+
+// Header summary: the episodes that still need something, across all seasons.
+export function showCountsText(data) {
+  return (data.tv_info?.seasons || []).length
+    ? seasonCountsText(
+        data.request.id,
+        { episodes: data.tv_info.seasons.flatMap((season) => season.episodes || []) },
+        { separator: ' · ', omit: ['available', 'unreleased'] },
+      )
+    : '';
 }
 
 // Empty-result placeholders are hidden under a failed search.
@@ -2198,6 +2212,7 @@ Object.assign(window, {
   renderSearchLoadingState,
   renderMovieSearchLoadingState,
   renderSeasonAccordion,
+  showCountsText,
   formatRelativePublishAge,
   isEpisodeComplete,
   markEpisodeAvailable,

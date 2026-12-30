@@ -51,6 +51,18 @@ describe('details modal staging', () => {
     await openRequestDetails(9);
   });
 
+  it('shows episode counts instead of the single request status in the TV header', async () => {
+    const data = details();
+    ['downloading', 'staged', 'available'].forEach((status, i) => {
+      data.tv_info.seasons[0].episodes[i].status = status;
+    });
+    globalThis.fetch = vi.fn(async (url) => json(url.startsWith('/requests/9/details') ? data : {}));
+
+    await openRequestDetails(9);
+
+    expect(document.getElementById('request-details-meta').textContent).toBe('TV · 1 downloading · 1 staged');
+  });
+
   it('keeps expanded rows, scroll position and the active tab after a staging action', async () => {
     episodeRow(2).open = true;
     setDetailsScope(9, 'staged');

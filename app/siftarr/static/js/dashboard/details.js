@@ -314,10 +314,12 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
     const data = await response.json();
     if (window.detailsLoadToken !== loadToken) return;
     title.textContent = data.request.title;
+    const isTv = data.request.media_type === 'tv';
+    const statusText = (isTv && window.showCountsText?.(data)) || String(data.request.status || '').replace(/_/g, ' ');
     const subtitleSegments = [
       data.request.year ? escapeHtml(String(data.request.year)) : '',
-      data.request.media_type ? escapeHtml(String(data.request.media_type)) : '',
-      data.request.status ? escapeHtml(String(data.request.status).replace(/_/g, ' ')) : '',
+      data.request.media_type ? (isTv ? 'TV' : escapeHtml(String(data.request.media_type))) : '',
+      escapeHtml(statusText),
     ].filter(Boolean);
     meta.textContent = subtitleSegments.join(' · ');
     overview.textContent = data.overseerr?.overview || 'No synopsis available.';
@@ -332,10 +334,7 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
         items.push(
           `<span class="badge badge-gray">${escapeHtml(String(data.request.media_type).toUpperCase())}</span>`,
         );
-      if (data.request.status)
-        items.push(
-          `<span class="badge badge-gray">${escapeHtml(String(data.request.status).replace(/_/g, ' '))}</span>`,
-        );
+      if (statusText) items.push(`<span class="badge badge-gray">${escapeHtml(statusText)}</span>`);
       metaRow.innerHTML = items.join('');
     }
     const releaseDateEl = document.getElementById('request-details-release-date');
@@ -354,7 +353,6 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
       overseerrLink.href = data.overseerr.url;
       overseerrLink.classList.remove('hidden');
     }
-    const isTv = data.request.media_type === 'tv';
     refreshPlexBtn?.classList.toggle('hidden', !isTv);
     seerrAvailableBtn?.classList.toggle('hidden', data.overseerr?.status === 'available');
     searchBtn?.classList.toggle('hidden', data.request.media_type !== 'movie');

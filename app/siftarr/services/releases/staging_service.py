@@ -30,6 +30,7 @@ from app.siftarr.services.lifecycle.episode_derive import (
     derive_request_status_from_episodes,
     derive_season_status,
 )
+from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
 from app.siftarr.services.lifecycle.pending_queue_service import PendingQueueService
 from app.siftarr.services.releases.release_disposition_service import (
     ReleaseDispositionService,
@@ -38,6 +39,7 @@ from app.siftarr.services.releases.release_disposition_service import (
 )
 from app.siftarr.services.releases.release_parser import (
     cached_parse_release_coverage,
+    named_episode_numbers,
 )
 from app.siftarr.services.releases.release_serializers import (
     compact_rule_evidence,
@@ -132,8 +134,14 @@ def _staged_selection_outcome(
     )
 
 
-def _set_unless_available(episode: Episode, status: RequestStatus) -> None:
-    """Set a covered episode's status without downgrading a COMPLETED episode."""
+def _set_unless_available(episode: Episode, status: RequestStatus, *, explicit: bool) -> None:
+    """Set a covered episode's status without downgrading a COMPLETED episode.
+
+    An UNRELEASED episode changes only when the user picked a release for it
+    alone, so a pack that lacks it does not stop its search after it airs.
+    """
+    if episode.status == RequestStatus.UNRELEASED and not explicit:
+        return
     if episode.status != RequestStatus.COMPLETED:
         episode.status = status
 
@@ -357,10 +365,18 @@ class StagingService:
             return False
 
     async def _delete_superseded_staged_torrents(self, torrents: list[StagedTorrent]) -> None:
-        """Delete superseded staged rows and any local staging files."""
+        """Delete superseded staged rows and files, then release their episodes."""
         for torrent in torrents:
             await self.delete_staged_files(torrent)
             await self.db.delete(torrent)
+        lifecycle = LifecycleService(self.db)
+        for torrent in torrents:
+            if torrent.request_id is None:
+                continue
+            statuses = (RequestStatus.STAGED,)
+            if torrent.status == "approved":
+                statuses += (RequestStatus.DOWNLOADING,)
+            await lifecycle.release_episodes(torrent.request_id, [torrent.title], statuses=statuses)
 
     # ── Episode-centric TV helpers ─────────────────────────────────
 
@@ -392,6 +408,8 @@ class StagingService:
         self,
         release: Release,
         status: RequestStatus,
+        *,
+        manual: bool,
     ) -> None:
         """Set episode statuses based on a release's coverage.
 
@@ -409,11 +427,12 @@ class StagingService:
             .join(Season, Episode.season_id == Season.id)
             .where(Season.request_id == release.request_id)
         )
-        if coverage.episode_number is not None and coverage.season_number is not None:
-            # Single episode
+        numbers = named_episode_numbers(release.title)
+        if numbers:
+            # Single or multi-episode release: only the named episodes
             query = query.where(
                 Season.season_number == coverage.season_number,
-                Episode.episode_number == coverage.episode_number,
+                Episode.episode_number.in_(numbers),
             )
         elif not coverage.is_complete_series:
             # Season pack or multi-season pack (complete series matches every season)
@@ -422,13 +441,15 @@ class StagingService:
             query = query.where(Season.season_number.in_(coverage.season_numbers))
         result = await self.db.execute(query)
         for episode in result.scalars().all():
-            _set_unless_available(episode, status)
+            _set_unless_available(episode, status, explicit=manual and len(numbers) == 1)
 
     async def _set_status_for_releases(
         self,
         request: Request,
         releases: list[Release],
         status: RequestStatus,
+        *,
+        manual: bool,
     ) -> None:
         """Set the status for the releases' coverage, without committing.
 
@@ -437,7 +458,7 @@ class StagingService:
         """
         if request.media_type == MediaType.TV:
             for release in releases:
-                await self._apply_release_to_episodes(release, status)
+                await self._apply_release_to_episodes(release, status, manual=manual)
             await self._recompute_tv_statuses(request.id)
         elif request.status != status:
             request.status = status
@@ -568,7 +589,12 @@ class StagingService:
                         await self._delete_superseded_staged_torrents(superseded)
                         replaced_active_selection = True
 
-            await self._set_status_for_releases(request, usable_releases, RequestStatus.STAGED)
+            await self._set_status_for_releases(
+                request,
+                usable_releases,
+                RequestStatus.STAGED,
+                manual=selection_source == "manual",
+            )
             await queue_service.remove_from_queue(request.id)
             await self.db.commit()
             action, message = _staged_selection_outcome(
@@ -711,7 +737,12 @@ class StagingService:
             if superseded_by_id:
                 await self._delete_superseded_staged_torrents(list(superseded_by_id.values()))
 
-        await self._set_status_for_releases(request, usable_releases, RequestStatus.DOWNLOADING)
+        await self._set_status_for_releases(
+            request,
+            usable_releases,
+            RequestStatus.DOWNLOADING,
+            manual=selection_source == "manual",
+        )
         await queue_service.remove_from_queue(request.id, commit=False)
         await self.db.commit()
         logger.info(
@@ -793,7 +824,7 @@ class StagingService:
                 source_release=release,
             )
             staged_ids.append(staged.id)
-            await self._apply_release_to_episodes(release, RequestStatus.STAGED)
+            await self._apply_release_to_episodes(release, RequestStatus.STAGED, manual=True)
 
         await self._recompute_tv_statuses(request.id)
         await PendingQueueService(self.db).remove_from_queue(request.id)

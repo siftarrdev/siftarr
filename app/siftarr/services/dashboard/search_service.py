@@ -47,6 +47,7 @@ from app.siftarr.services.releases.release_parser import (
 from app.siftarr.services.releases.release_serializers import (
     apply_known_season_metadata,
     finalize_releases,
+    scope_to_episode_set,
     season_pack_release_sort_key,
     serialize_active_staged_torrent,
     serialize_stored_evaluated_release,
@@ -584,17 +585,18 @@ class SearchService:
     async def _is_episode_downloading(
         self, request_id: int, season_number: int, episode_number: int
     ) -> bool:
-        status = await self.db.scalar(
-            select(Episode.status)
-            .join(Season, Episode.season_id == Season.id)
-            .where(
-                Season.request_id == request_id,
-                Season.season_number == season_number,
-                Episode.episode_number == episode_number,
+        episode = (
+            await self.db.execute(
+                select(Episode.status, Episode.air_date)
+                .join(Season, Episode.season_id == Season.id)
+                .where(
+                    Season.request_id == request_id,
+                    Season.season_number == season_number,
+                    Episode.episode_number == episode_number,
+                )
             )
-        )
-        if status == RequestStatus.DOWNLOADING:
-            return True
+        ).first()
+        status, air_date = episode if episode else (None, None)
         result = await self.db.execute(
             select(StagedTorrent).where(
                 StagedTorrent.request_id == request_id,
@@ -608,11 +610,21 @@ class SearchService:
                 for torrent in result.scalars().all()
             ],
         )
-        season_numbers = await self.db.scalars(
-            select(Season.season_number).where(Season.request_id == request_id)
+        season_numbers = list(
+            await self.db.scalars(
+                select(Season.season_number).where(Season.request_id == request_id)
+            )
         )
-        return approved_covers_episode(
-            approved, season_number, episode_number, list(season_numbers)
+        covered = approved_covers_episode(
+            approved, season_number, episode_number, season_numbers, air_date
+        )
+        if covered or status != RequestStatus.DOWNLOADING:
+            return covered
+        # The stored status outlives a dead torrent. Keep blocking only if a live
+        # torrent has contents that its title does not reveal.
+        return any(
+            not scope_to_episode_set(torrent["target_scope"], season_numbers)
+            for torrent in approved
         )
 
     async def _search_tv_episode_exact(
