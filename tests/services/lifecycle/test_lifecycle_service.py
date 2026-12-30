@@ -188,6 +188,82 @@ def test_is_unreleased(media_type, tmdb_id, details, episodes, extra, expected):
     assert result is expected
 
 
+def _movie(release_date, *entries, status="Released"):
+    """Seerr movie details; each entry is (country, TMDB release type, date)."""
+    return {
+        "status": status,
+        "releaseDate": release_date,
+        "releases": {
+            "results": [
+                {
+                    "iso_3166_1": country,
+                    "release_dates": [{"type": kind, "release_date": f"{day}T00:00:00.000Z"}],
+                }
+                for country, kind, day in entries
+            ]
+        },
+    }
+
+
+# Real dates from TMDB, reduced to the entries that decide the result.
+MOANA = _movie("2026-07-08", ("AR", 3, "2026-07-08"), ("US", 4, "2026-09-08"))
+DUNE = _movie("2026-12-15", ("US", 1, "2026-12-02"), ("BR", 3, "2026-12-15"))
+ODYSSEY = _movie("2026-07-15", ("BE", 3, "2026-07-15"), ("US", 4, "2026-11-17"))
+CAMP_ROCK = _movie("2026-08-13", ("US", 6, "2026-08-13"), ("AU", 4, "2026-08-14"))
+TWELVE_DATES = _movie("2026-12-31", ("UA", 3, "2026-12-31"), ("DE", 4, "2026-11-05"))
+
+
+@pytest.mark.parametrize(
+    ("details", "last_unreleased_day", "first_released_day"),
+    [
+        pytest.param(MOANA, "2026-09-07", "2026-09-08", id="cinema-release-waits-for-digital"),
+        pytest.param(ODYSSEY, "2026-11-16", "2026-11-17", id="long-cinema-run"),
+        pytest.param(DUNE, "2027-03-14", "2027-03-15", id="no-home-date-uses-fallback"),
+        pytest.param(CAMP_ROCK, "2026-08-12", "2026-08-13", id="tv-premiere"),
+        pytest.param(TWELVE_DATES, "2026-11-04", "2026-11-05", id="digital-before-cinema"),
+        pytest.param(
+            _movie("2026-01-01", ("US", 3, "2026-01-01"), ("JP", 5, "2027-01-01")),
+            "2026-06-29",
+            "2026-06-30",
+            id="distant-home-date-is-capped",
+        ),
+        pytest.param(
+            _movie("2026-04-10"), "2026-04-09", "2026-04-10", id="only-a-primary-release-date"
+        ),
+    ],
+)
+def test_movie_is_released_when_a_download_is_realistic(
+    details, last_unreleased_day, first_released_day
+):
+    request = SimpleNamespace(media_type="movie", tmdb_id=1)
+
+    def unreleased_on(day):
+        return is_unreleased(request, media_details=details, today=date.fromisoformat(day))
+
+    assert unreleased_on(last_unreleased_day) is True
+    assert unreleased_on(first_released_day) is False
+
+
+@pytest.mark.parametrize(("status", "expected"), [("Released", False), ("In Production", True)])
+def test_undated_movie_follows_tmdb_status(status, expected):
+    request = SimpleNamespace(media_type="movie", tmdb_id=1)
+
+    assert is_unreleased(request, media_details=_movie("", status=status), today=TODAY) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [S.UNRELEASED, S.PENDING])
+async def test_failed_details_lookup_keeps_movie_status(db, status):
+    request = await make_request(db, media_type=MediaType.MOVIE, tmdb_id=1384758, status=status)
+    await db.commit()
+    request_id = request.id
+    overseerr = AsyncMock()
+    overseerr.get_media_details.return_value = None
+
+    assert await UnreleasedEvaluator(db, overseerr).evaluate_and_apply(request) is None
+    assert (await _reload_request(db, request_id)).status == status
+
+
 async def _episode_statuses(db, season_id):
     result = await db.execute(
         select(Episode).where(Episode.season_id == season_id).order_by(Episode.episode_number)

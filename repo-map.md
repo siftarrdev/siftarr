@@ -209,7 +209,7 @@ Business logic and integrations, organized into thematic subpackages:
 - `qbit_move_service.py` — qBit move and retention service: selects eligible completed torrents (managed first, optional unmanaged fallback), computes safe destinations using Siftarr metadata then regex fallback, moves via qBittorrent `set_location(move=True)`, updates move tracking fields on managed torrents, performs retention cleanup (remove old completed torrents by seeding_time, keep files); called from scheduler's download-completion loop
 - `overseerr_sync_service.py` — best-effort lifecycle sync back to Overseerr (approves every linked Seerr request)
 - `request_link_service.py` — one local request per movie/show: finds the row for a media ID, links new Seerr requests, and reactivates denied/failed/completed/unreleased rows, and shows each row under its newest request's date and requester
-- `unreleased_service.py` — unreleased content handling
+- `unreleased_service.py` — unreleased content handling; `movie_available_from` gives the home-release date used by the verdict and the dashboard
 
 **`releases/`** — Release processing and staging
 - `release_parser.py` — parse release names; classifies exact episodes, season/multi-season/complete-series packs, multi-episode packs; `cached_parse_release_coverage` (lru_cache, maxsize=4096)
