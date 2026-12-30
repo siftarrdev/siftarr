@@ -40,6 +40,28 @@ function initDashboard() {
     const sortKey = th.dataset.sort === 'ovstatus' ? 'ovrank' : th.dataset.sort;
     window.sortTable(th.dataset.table, sortKey);
   });
+  function trapDetailsFocus(e) {
+    const stacked = ['deny-modal', 'replace-modal', 'seerr-available-modal', 'large-tv-search-modal'].some(
+      (id) => document.getElementById(id)?.classList.contains('hidden') === false,
+    );
+    if (stacked) return;
+    const root = document.getElementById(window.isActivityPanelOpen?.() ? 'activity-panel' : 'request-details-panel');
+    if (!root) return;
+    const items = Array.from(
+      root.querySelectorAll('a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])'),
+    ).filter((el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    const inside = root.contains(document.activeElement);
+    if (e.shiftKey && (!inside || document.activeElement === first || document.activeElement === root)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (!inside || document.activeElement === last)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
   document.addEventListener('keydown', (e) => {
     const modal = document.getElementById('request-details-modal');
     const largeTvSearchModal = document.getElementById('large-tv-search-modal');
@@ -53,7 +75,9 @@ function initDashboard() {
       return;
     }
     if (modal.classList.contains('hidden')) return;
-    if (e.key === 'Escape') {
+    if (e.key === 'Tab') {
+      trapDetailsFocus(e);
+    } else if (e.key === 'Escape') {
       const dropdown = document.getElementById('tv-search-scope-menu');
       if (dropdown && !dropdown.classList.contains('hidden')) {
         window.closeTvSearchScopeMenu();
@@ -64,6 +88,8 @@ function initDashboard() {
         return;
       }
       window.closeRequestDetails();
+    } else if (e.target?.closest?.('input, select, textarea')) {
+      return;
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
       window.navigateDetails(-1);

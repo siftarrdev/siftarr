@@ -4,21 +4,25 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import BackgroundTasks
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.siftarr.models.download_health import HEALTH_STATUS_MISSING, DownloadHealth
 from app.siftarr.models.request import RequestStatus
-from app.siftarr.models.staged_torrent import STAGED_STATUS_STAGED
+from app.siftarr.models.search_history import SearchRun
+from app.siftarr.models.staged_torrent import STAGED_STATUS_APPROVED, STAGED_STATUS_STAGED
 from app.siftarr.services.dashboard.dashboard_service import DashboardTVDetails
 from app.siftarr.services.dashboard.tv_details_service import (
     compute_sync_metadata,
     count_request_episode_states,
-    count_season_episode_states,
     load_tv_seasons_with_episodes,
 )
+from app.siftarr.services.lifecycle.download_health_service import DownloadHealthService
+from app.siftarr.services.releases.release_parser import cached_parse_release_coverage
 from app.siftarr.services.releases.release_serializers import (
     apply_known_season_metadata,
     scope_to_episode_set,
@@ -27,6 +31,76 @@ from app.siftarr.services.releases.release_storage import get_release_persistenc
 from app.siftarr.services.utils.type_utils import coerce_int_list
 
 logger = logging.getLogger(__name__)
+
+# search_runs.search_mode of a single-episode search.
+EPISODE_SEARCH_MODE = "episode"
+# A search still "running" after this long was interrupted, e.g. by a restart.
+_STALE_SEARCH_AFTER = timedelta(minutes=15)
+_DEAD_QBIT_STATES = ("error", "missingFiles")
+
+
+async def live_approved_torrents(
+    db: AsyncSession, torrents: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    """Return approved torrents that are not known to be missing or errored in qBittorrent."""
+    approved = [t for t in torrents if t.get("status") == STAGED_STATUS_APPROVED]
+    ids = [t["id"] for t in approved if isinstance(t.get("id"), int)]
+    if not ids:
+        return approved
+    result = await db.execute(
+        select(DownloadHealth.staged_torrent_id).where(
+            DownloadHealth.staged_torrent_id.in_(ids),
+            or_(
+                DownloadHealth.status == HEALTH_STATUS_MISSING,
+                DownloadHealth.last_state.in_(_DEAD_QBIT_STATES),
+            ),
+        )
+    )
+    dead = set(result.scalars().all())
+    return [t for t in approved if t.get("id") not in dead]
+
+
+def approved_covers_episode(
+    torrents: list[dict[str, object]],
+    season_number: int,
+    episode_number: int,
+    known_season_numbers: list[int],
+) -> bool:
+    """Return whether an approved torrent is known to contain this episode.
+
+    Unlike the staged overlay, an unresolved scope covers nothing.
+    """
+    for torrent in torrents:
+        title = torrent.get("title")
+        if isinstance(title, str):
+            coverage = cached_parse_release_coverage(title)
+            if coverage.episode_number is not None:
+                # Multi-episode releases have a season-pack scope; read the numbers.
+                if coverage.season_number == season_number and (
+                    episode_number
+                    in DownloadHealthService.episode_numbers_from_title(title, season_number)
+                    | {coverage.episode_number}
+                ):
+                    return True
+                continue
+        episode_set = scope_to_episode_set(torrent.get("target_scope"), known_season_numbers)
+        if (season_number, episode_number) in episode_set or (season_number, None) in episode_set:
+            return True
+    return False
+
+
+def _serialize_last_search(run: Any) -> dict[str, object]:
+    started_at = run.started_at.replace(tzinfo=UTC)
+    status = run.status
+    if status == "running" and datetime.now(UTC) - started_at > _STALE_SEARCH_AFTER:
+        status = "failed"
+    counts = run.counts or {}
+    return {
+        "status": status,
+        "searched_at": started_at.isoformat(),
+        "results_count": counts.get("total", 0),
+        "passed_count": counts.get("passed"),
+    }
 
 
 class TVEnrichmentService:
@@ -66,6 +140,9 @@ class TVEnrichmentService:
         for episode in episodes:
             episodes_by_season.setdefault(episode.season_id, []).append(episode)
 
+        approved_torrents = await live_approved_torrents(self.db, active_staged_torrents)
+        last_searches = await self._load_last_episode_searches(request_id)
+
         sync_state = compute_sync_metadata(
             seasons, episodes_by_season, request_id, background_tasks
         )
@@ -77,7 +154,17 @@ class TVEnrichmentService:
             available_count = sum(
                 1 for ep in season_episodes if ep.status == RequestStatus.COMPLETED
             )
-            state_counts = count_season_episode_states(season_episodes)
+            downloading_episode_numbers = {
+                ep.episode_number
+                for ep in season_episodes
+                if ep.status != RequestStatus.COMPLETED
+                and approved_covers_episode(
+                    approved_torrents,
+                    season.season_number,
+                    ep.episode_number,
+                    known_season_numbers,
+                )
+            }
             # Plex availability outranks the staging overlay. A staged
             # season-pack / multi-season / complete-series torrent covers every
             # episode in its scope, which otherwise repainted finished seasons as
@@ -87,6 +174,7 @@ class TVEnrichmentService:
                 ep.episode_number
                 for ep in season_episodes
                 if ep.status != RequestStatus.COMPLETED
+                and ep.episode_number not in downloading_episode_numbers
                 and self._episode_has_staged_scope(
                     season.season_number,
                     ep.episode_number,
@@ -98,26 +186,40 @@ class TVEnrichmentService:
             season_staged = self._season_has_staged_scope(
                 season.season_number, staged_overlay_torrents, known_season_numbers
             ) and (bool(staged_episode_numbers) or not season_episodes)
-            pending_count = max(state_counts["pending"] - staged_count, 0)
+            displayed_statuses = {
+                ep.episode_number: RequestStatus.DOWNLOADING.value
+                if ep.episode_number in downloading_episode_numbers
+                else STAGED_STATUS_STAGED
+                if ep.episode_number in staged_episode_numbers
+                else ep.status.value
+                for ep in season_episodes
+            }
+            displayed = list(displayed_statuses.values())
+            season_status = season.status.value
+            if downloading_episode_numbers:
+                season_status = RequestStatus.DOWNLOADING.value
+            elif season_staged:
+                season_status = STAGED_STATUS_STAGED
             seasons_data.append(
                 {
                     "id": season.id,
                     "season_number": season.season_number,
-                    "status": STAGED_STATUS_STAGED if season_staged else season.status.value,
+                    "status": season_status,
                     "available_count": available_count,
                     "total_count": len(season_episodes),
-                    "pending_count": pending_count,
+                    "pending_count": displayed.count(RequestStatus.PENDING.value),
                     "staged_count": staged_count,
-                    "unreleased_count": state_counts["unreleased"],
+                    "unreleased_count": displayed.count(RequestStatus.UNRELEASED.value),
                     "episodes": [
                         {
                             "id": ep.id,
                             "episode_number": ep.episode_number,
                             "title": ep.title,
                             "air_date": ep.air_date.isoformat() if ep.air_date else None,
-                            "status": STAGED_STATUS_STAGED
-                            if ep.episode_number in staged_episode_numbers
-                            else ep.status.value,
+                            "status": displayed_statuses[ep.episode_number],
+                            "last_search": last_searches.get(
+                                (season.season_number, ep.episode_number)
+                            ),
                         }
                         for ep in season_episodes
                     ],
@@ -143,6 +245,25 @@ class TVEnrichmentService:
             sync_state=sync_state,
             aggregate_counts=count_request_episode_states(seasons_data),
         )
+
+    async def _load_last_episode_searches(
+        self, request_id: int
+    ) -> dict[tuple[object, object], dict[str, object]]:
+        """Return the latest single-episode search per (season, episode), in one query."""
+        result = await self.db.execute(
+            select(SearchRun.scope, SearchRun.status, SearchRun.counts, SearchRun.started_at)
+            .where(
+                SearchRun.request_id == request_id,
+                SearchRun.search_mode == EPISODE_SEARCH_MODE,
+            )
+            .order_by(SearchRun.started_at, SearchRun.id)
+        )
+        # Ascending order: later runs overwrite earlier ones.
+        return {
+            (run.scope["season_number"], run.scope["episode_number"]): _serialize_last_search(run)
+            for run in result.all()
+            if run.scope
+        }
 
     def _season_has_staged_scope(
         self,

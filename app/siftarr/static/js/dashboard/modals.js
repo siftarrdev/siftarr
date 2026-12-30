@@ -114,21 +114,26 @@ export async function postToAction(action, trigger, scope = null) {
       window.updateRequestRow(requestId, data.result);
       resetTrigger();
       refreshCurrentTabContent();
+      window.reloadOpenDetailsIfActive?.(requestId);
     };
-    const onError = function () {
+    const onError = function (data) {
       resetTrigger();
+      if (data?.phase !== 'cancelled') window.reloadOpenDetailsIfActive?.(requestId);
     };
+    let accepted;
     if (isTv) {
-      window.startTvSearchProgress(
+      accepted = window.startTvSearchProgress(
         '/requests/' + requestId + '/search/stream',
         'Search for new: ' + title,
         onComplete,
         onError,
         '/requests/' + requestId + '/search/cancel',
+        { key: 'request:' + requestId },
       );
     } else {
-      window.startSearchProgress(requestId, title, onComplete, onError);
+      accepted = window.startSearchProgress(requestId, title, onComplete, onError);
     }
+    if (accepted === false) resetTrigger();
   }
 }
 async function handleBulkDenyAction(event, form) {

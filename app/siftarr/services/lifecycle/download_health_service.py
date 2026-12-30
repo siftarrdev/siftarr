@@ -653,7 +653,7 @@ class DownloadHealthService:
         return cooldown_until
 
     @staticmethod
-    def _episode_numbers_from_title(title: str, season_number: int) -> set[int]:
+    def episode_numbers_from_title(title: str, season_number: int) -> set[int]:
         """Return explicit multi-episode numbers from an episode release title."""
         match = re.search(r"\bS(?P<season>\d{1,2})E(?P<episode>\d{1,3})", title, re.I)
         if match is None or int(match.group("season")) != season_number:
@@ -687,7 +687,7 @@ class DownloadHealthService:
             return requested_numbers.copy()
         if coverage.episode_number is None or coverage.season_number != season_number:
             return set()
-        return cls._episode_numbers_from_title(title, season_number).intersection(requested_numbers)
+        return cls.episode_numbers_from_title(title, season_number).intersection(requested_numbers)
 
     @classmethod
     def _reset_request_scope(cls, request: Request, title: str) -> dict[str, object]:

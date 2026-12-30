@@ -480,6 +480,14 @@ def serialize_active_staged_torrent(
         "status": staged_torrent.status,
         "selection_source": staged_torrent.selection_source,
         "target_scope": serialize_target_scope(media_type=media_type, title=staged_torrent.title),
+        "size": staged_torrent.size,
+        "score": staged_torrent.score,
+        "indexer": staged_torrent.indexer,
+        "seeders": staged_torrent.seeders_snapshot,
+        # Stored as naive UTC.
+        "created_at": staged_torrent.created_at.replace(tzinfo=UTC).isoformat()
+        if staged_torrent.created_at
+        else None,
     }
     info_hash = release_identity.get("info_hash")
     model_magnet = getattr(staged_torrent, "magnet_url", None)

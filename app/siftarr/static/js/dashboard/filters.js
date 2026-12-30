@@ -115,7 +115,7 @@ export function filterTabByInput(inputId) {
 export function filterReleaseCards() {
   const filterEl = document.getElementById('release-filter-input');
   const releasesContainer = document.getElementById('request-details-releases');
-  if (!filterEl || !releasesContainer) return;
+  if (!filterEl || !releasesContainer || window.currentRequestMediaType === 'tv') return;
   const filter = filterEl.value.toLowerCase();
   releasesContainer.innerHTML =
     '<ul class="divide-y divide-gray-700/40">' +

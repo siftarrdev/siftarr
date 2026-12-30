@@ -128,21 +128,28 @@ export async function postToAction(action, trigger, scope = null) {
       window.updateRequestRow(requestId, data.result);
       resetTrigger();
       refreshCurrentTabContent();
+      // The modal for this title may be open and waiting on this search.
+      window.reloadOpenDetailsIfActive?.(requestId);
     };
-    const onError = function () {
+    const onError = function (data) {
       resetTrigger();
+      if (data?.phase !== 'cancelled') window.reloadOpenDetailsIfActive?.(requestId);
     };
+    let accepted;
     if (isTv) {
-      window.startTvSearchProgress(
+      accepted = window.startTvSearchProgress(
         '/requests/' + requestId + '/search/stream',
         'Search for new: ' + title,
         onComplete,
         onError,
         '/requests/' + requestId + '/search/cancel',
+        { key: 'request:' + requestId },
       );
     } else {
-      window.startSearchProgress(requestId, title, onComplete, onError);
+      accepted = window.startSearchProgress(requestId, title, onComplete, onError);
     }
+    // Already queued or running: that search owns the callbacks.
+    if (accepted === false) resetTrigger();
   }
 }
 

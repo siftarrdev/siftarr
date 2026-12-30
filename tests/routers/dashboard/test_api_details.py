@@ -246,6 +246,11 @@ async def test_request_details_marks_the_active_staged_movie_release(db, backgro
         "status": "staged",
         "selection_source": "rule",
         "target_scope": {"type": "request"},
+        "size": stage.size,
+        "score": stage.score,
+        "indexer": stage.indexer,
+        "seeders": None,
+        "created_at": stage.created_at.replace(tzinfo=UTC).isoformat(),
     }
     assert body["active_staged_torrent"] == expected
     assert body["active_staged_torrents"] == [expected]
@@ -282,6 +287,11 @@ async def test_request_details_restores_persisted_active_stage_for_tv_episode(db
         "status": "staged",
         "selection_source": "manual",
         "target_scope": scope,
+        "size": stage.size,
+        "score": stage.score,
+        "indexer": stage.indexer,
+        "seeders": None,
+        "created_at": stage.created_at.replace(tzinfo=UTC).isoformat(),
     }
     assert body["active_staged_torrents"] == [expected]
     first, second = body["releases"]

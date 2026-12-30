@@ -9,7 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.siftarr.config import get_settings
 from app.siftarr.models.episode import Episode
-from app.siftarr.models.request import Request, RequestStatus
+from app.siftarr.models.request import (
+    ACTIVE_STAGING_WORKFLOW_STATUSES,
+    Request,
+    RequestStatus,
+)
 from app.siftarr.models.season import Season
 from app.siftarr.services.integrations.overseerr_service import OverseerrService
 from app.siftarr.services.integrations.plex_service import PlexService
@@ -75,7 +79,11 @@ async def persist_episode_availability(
             is_on_plex = availability.get((season.season_number, episode.episode_number), False)
             if is_on_plex:
                 episode.status = RequestStatus.COMPLETED
-            elif isinstance(episode.air_date, date) and episode.air_date > datetime.now(UTC).date():
+            elif (
+                isinstance(episode.air_date, date)
+                and episode.air_date > datetime.now(UTC).date()
+                and episode.status not in ACTIVE_STAGING_WORKFLOW_STATUSES
+            ):
                 # Future episode not yet on Plex → mark as unreleased
                 episode.status = RequestStatus.UNRELEASED
             # Otherwise preserve existing status for episodes not yet on Plex
@@ -182,6 +190,7 @@ class EpisodeSyncService:
             )
         )
         season = season_result.scalar_one_or_none()
+        is_new_season = season is None
 
         if season is None:
             season = Season(
@@ -217,15 +226,13 @@ class EpisodeSyncService:
                 with contextlib.suppress(ValueError, TypeError):
                     air_date = date.fromisoformat(air_date_str[:10])
 
-            episode_status = derive_episode_status(is_on_plex=False, air_date=air_date)
-
             if episode is None:
                 episode = Episode(
                     season_id=season.id,
                     episode_number=episode_number,
                     title=title,
                     air_date=air_date,
-                    status=episode_status,
+                    status=derive_episode_status(is_on_plex=False, air_date=air_date),
                 )
                 self.db.add(episode)
             else:
@@ -233,9 +240,18 @@ class EpisodeSyncService:
                     episode.title = title
                 if air_date:
                     episode.air_date = air_date
-                episode.status = episode_status
+                # Overseerr knows nothing about workflow or Plex state, so it may
+                # only move episodes between the two states that air dates decide.
+                if episode.status in (RequestStatus.PENDING, RequestStatus.UNRELEASED):
+                    episode.status = derive_episode_status(
+                        is_on_plex=False, air_date=episode.air_date
+                    )
 
             season_episodes.append(episode)
+
+        # A failed season-details fetch must not derive statuses from nothing.
+        if not episodes_data and not is_new_season:
+            season_episodes = await _load_season_episodes(self.db, season)
 
         return season, season_episodes
 
@@ -340,11 +356,27 @@ class EpisodeSyncService:
 
     async def _apply_plex_availability(self, request: Request, seasons: list[Season]) -> None:
         """Override episode statuses based on authoritative Plex availability."""
-        if self._plex is None or not seasons:
+        plex = self._plex
+        # An unconfigured client reports "nothing found" as authoritative.
+        if plex is None or not seasons or not plex.base_url or not plex.token:
             return
 
-        rating_key, lookup_authoritative = await self._resolve_plex_rating_key(request, self._plex)
-        if not lookup_authoritative:
+        rating_key, authoritative = await self._resolve_plex_rating_key(request, plex)
+        availability: dict[tuple[int, int], bool] = {}
+        if authoritative and rating_key:
+            result = await plex.get_episode_availability_result(rating_key)
+            if not result.authoritative:
+                logger.warning(
+                    "EpisodeSyncService: degraded Plex sync for request %s (%s); "
+                    "Plex episode availability was inconclusive, "
+                    "preserving existing episode/request state",
+                    request.id,
+                    request.title,
+                )
+                return
+            availability = result.availability
+
+        if not authoritative:
             logger.warning(
                 "EpisodeSyncService: degraded Plex sync for request %s (%s); "
                 "Plex lookup was inconclusive, preserving existing episode/request state",
@@ -353,7 +385,16 @@ class EpisodeSyncService:
             )
             return
 
-        if not rating_key:
+        # Plex answered, so a COMPLETED episode it no longer has was removed.
+        removed = False
+        for season in seasons:
+            for episode in await _load_season_episodes(self.db, season):
+                key = (season.season_number, episode.episode_number)
+                if episode.status == RequestStatus.COMPLETED and not availability.get(key):
+                    episode.status = RequestStatus.PENDING
+                    removed = True
+
+        if not rating_key and not removed:
             logger.info(
                 "EpisodeSyncService: could not resolve Plex rating key for request %s (%s)",
                 request.id,
@@ -361,24 +402,12 @@ class EpisodeSyncService:
             )
             return
 
-        availability_result = await self._plex.get_episode_availability_result(rating_key)
-        if not availability_result.authoritative:
-            logger.warning(
-                "EpisodeSyncService: degraded Plex sync for request %s (%s); "
-                "Plex episode availability was inconclusive, preserving existing episode/request state",
-                request.id,
-                request.title,
-            )
-            return
-
-        await persist_episode_availability(
-            self.db, request, seasons, availability_result.availability
-        )
+        await persist_episode_availability(self.db, request, seasons, availability)
 
         logger.info(
             "EpisodeSyncService: applied Plex availability for request %s (%d episodes on Plex)",
             request.id,
-            sum(1 for v in availability_result.availability.values() if v),
+            sum(1 for v in availability.values() if v),
         )
 
     async def sync_request(self, request_id: int) -> list[Season]:

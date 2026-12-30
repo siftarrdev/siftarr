@@ -176,8 +176,8 @@ Business logic and integrations, organized into thematic subpackages:
 - `dashboard_service.py` — dashboard DTOs and response serializers only (load/assembly logic in sub-services)
 - `detail_service.py` — request detail loading (releases, timeline, TV enrichment integration) plus stored-release title/resolution filtering, sorting, pagination counts, and applied-control metadata
 - `tv_details_service.py` — TV details and sync metadata helpers
-- `tv_enrichment_service.py` — TV season/episode enrichment (season data, coverage-based release grouping)
-- `search_service.py` — ad hoc release evaluation/selection, request search orchestration, and committed ad-hoc TV result update notifications
+- `tv_enrichment_service.py` — TV season/episode enrichment (season data, coverage-based release grouping, staged/downloading overlays, latest episode search)
+- `search_service.py` — ad hoc release evaluation/selection, request search orchestration, single-episode search history, and committed ad-hoc TV result update notifications
 - `torrent_grouping.py` — tiered qBit-to-request matching (hash → staged name → other staged statuses → parsed release title), row serialization, and request-grouped payload building for the Torrent Status APIs (live qBit view only, no persisted history)
 
 **`decisions/`** — Rule engine and decision pipeline
