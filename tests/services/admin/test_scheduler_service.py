@@ -355,6 +355,46 @@ async def test_recheck_unreleased_persists_tv_unreleased_and_pending_transitions
     assert queued_request_ids == [request.id]
 
 
+async def test_recheck_returns_pending_movies_without_home_release_to_unreleased(
+    monkeypatch, session_maker, db
+):
+    today = date.today()
+    monkeypatch.setattr(scheduler_service, "get_settings", lambda: SimpleNamespace())
+    release_dates = {1: today - timedelta(days=5), 2: today - timedelta(days=200)}
+
+    class FakeOverseerrService:
+        def __init__(self, settings):
+            pass
+
+        async def get_media_details(self, media_type, tmdb_id):
+            cinema = release_dates[tmdb_id].isoformat()
+            entry = {"type": 3, "release_date": f"{cinema}T00:00:00.000Z"}
+            return {
+                "status": "Released",
+                "releaseDate": cinema,
+                "releases": {"results": [{"iso_3166_1": "US", "release_dates": [entry]}]},
+            }
+
+    monkeypatch.setattr(scheduler_service, "OverseerrService", FakeOverseerrService)
+    movies = [
+        await make_request(
+            db,
+            media_type=MediaType.MOVIE,
+            external_id=str(tmdb_id),
+            tmdb_id=tmdb_id,
+            status=RequestStatus.PENDING,
+        )
+        for tmdb_id in release_dates
+    ]
+    await db.commit()
+
+    await SchedulerService(session_maker, logger=MagicMock())._recheck_unreleased()
+
+    async with session_maker() as session:
+        statuses = [(await session.get(Request, movie.id)).status for movie in movies]
+    assert statuses == [RequestStatus.UNRELEASED, RequestStatus.PENDING]
+
+
 @pytest.mark.asyncio
 async def test_recent_plex_scan_returns_locked_when_job_already_running(monkeypatch):
     """Concurrent recent scan triggers should report lock contention."""
