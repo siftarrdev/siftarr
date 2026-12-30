@@ -15,6 +15,7 @@ from app.siftarr.services.dashboard.dashboard_service import (
 )
 from app.siftarr.services.dashboard.detail_service import DetailService
 from app.siftarr.services.integrations.plex_service import PlexService
+from app.siftarr.services.lifecycle.download_health_service import DownloadHealthService
 from app.siftarr.services.request_service import load_request_or_404
 from app.siftarr.services.search_history_service import SearchHistoryService
 
@@ -54,7 +55,11 @@ async def request_details(
         sort=sort,
         direction=direction,
     )
-    return JSONResponse(serialize_request_details_response(details), background=background_tasks)
+    payload = serialize_request_details_response(details)
+    payload["plex_unmatched"] = await DownloadHealthService(db).list_unmatched_in_plex(
+        request_id=request_id
+    )
+    return JSONResponse(payload, background=background_tasks)
 
 
 @router.get("/{request_id}/search-history")

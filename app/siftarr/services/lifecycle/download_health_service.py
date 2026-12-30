@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from urllib.parse import quote
@@ -29,7 +29,9 @@ from app.siftarr.models.download_health import (
     DownloadHealth,
 )
 from app.siftarr.models.request import (
+    NON_TERMINAL_REQUEST_STATUSES,
     RESETTABLE_EPISODE_DOWNLOAD_STATUSES,
+    MediaType,
     Request,
     RequestStatus,
     is_terminal_request_status,
@@ -37,6 +39,9 @@ from app.siftarr.models.request import (
 from app.siftarr.models.season import Season
 from app.siftarr.models.staged_torrent import StagedTorrent
 from app.siftarr.services.integrations.qbittorrent_service import QbittorrentService
+from app.siftarr.services.lifecycle.download_completion_service import (
+    download_completed_torrent_ids,
+)
 from app.siftarr.services.lifecycle.episode_derive import (
     derive_request_status_from_episodes,
     derive_season_status,
@@ -56,6 +61,9 @@ HEALTH_EVENT_WARNING = "download_health_warning"
 HEALTH_EVENT_RECOVERY_ELIGIBLE = "download_health_recovery_eligible"
 HEALTH_EVENT_MISSING = "download_health_missing"
 HEALTH_EVENT_RECOVERED = "download_health_recovered"
+
+# How long Plex gets to match a finished download before Siftarr warns.
+PLEX_MATCH_GRACE = timedelta(hours=24)
 
 # qBittorrent states in these groups do not represent useful download work.
 # Time spent there is accumulated separately and removed when a torrent resumes.
@@ -458,6 +466,7 @@ class DownloadHealthService:
             "qbit_last_activity": _iso(attempt.qbit_last_activity),
             "qbit_completed_on": _iso(attempt.qbit_completed_on),
             "failure_reason": attempt.failure_reason,
+            "finished_at": _iso(attempt.completed_at),
             "recovery_disposition": attempt.recovery_disposition,
             "cooldown_until": _iso(attempt.cooldown_until),
             "age_hours": round(age_seconds / 3600, 3) if age_seconds is not None else None,
@@ -518,6 +527,98 @@ class DownloadHealthService:
             .order_by(DownloadHealth.recovery_eligible_at.desc(), DownloadHealth.warning_at.desc())
         )
         return [self._serialize_attempt(row, now=observed_at) for row in result.scalars().all()]
+
+    async def list_unmatched_in_plex(
+        self, *, request_id: int | None = None, now: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Return finished downloads that Plex has still not matched.
+
+        Read-only, and derived from existing rows. A torrent counts as finished
+        only when qBittorrent was seen at 100% (health row or a per-torrent
+        download_completed log), never merely because it disappeared.
+        """
+        observed_at = _as_utc(now) or datetime.now(UTC)
+        query = (
+            select(StagedTorrent, Request, DownloadHealth)
+            .join(Request, Request.id == StagedTorrent.request_id)
+            .outerjoin(DownloadHealth, DownloadHealth.staged_torrent_id == StagedTorrent.id)
+            .where(
+                StagedTorrent.status == "approved",
+                Request.status.in_(NON_TERMINAL_REQUEST_STATUSES),
+            )
+            .options(selectinload(Request.seasons).selectinload(Season.episodes))
+        )
+        if request_id is not None:
+            query = query.where(Request.id == request_id)
+        rows = (await self.db.execute(query)).all()
+        if not rows:
+            return []
+
+        # Filtered by request_id so the large activity_logs table is never scanned.
+        logs = await self.db.execute(
+            select(ActivityLog.details, ActivityLog.created_at).where(
+                ActivityLog.request_id.in_({request.id for _, request, _ in rows}),
+                ActivityLog.event_type == EventType.DOWNLOAD_COMPLETED.value,
+            )
+        )
+        logged: dict[int, datetime] = {}
+        for details, created_at in logs.all():
+            created = _as_utc(created_at)
+            if created is None:
+                continue
+            for torrent_id in download_completed_torrent_ids(details):
+                logged[torrent_id] = min(logged.get(torrent_id, created), created)
+
+        unmatched: list[dict[str, Any]] = []
+        for staged, request, attempt in rows:
+            times = [logged.get(staged.id)]
+            if attempt is not None:
+                times += [_as_utc(attempt.qbit_completed_on), _as_utc(attempt.completed_at)]
+            finished_at = min((value for value in times if value), default=None)
+            if finished_at is None or observed_at - finished_at < PLEX_MATCH_GRACE:
+                continue
+            episodes: list[str] = []
+            if request.media_type == MediaType.TV:
+                episodes = self._unmatched_episodes(request, staged.title, finished_at.date())
+                if not episodes:
+                    continue
+            unmatched.append(
+                {
+                    "torrent_id": staged.id,
+                    "request_id": request.id,
+                    "request_title": request.title,
+                    "torrent_title": staged.title,
+                    "finished_at": finished_at.isoformat(),
+                    "finished_on": finished_at.date().isoformat(),
+                    "episodes": episodes,
+                }
+            )
+        return sorted(unmatched, key=lambda item: item["finished_at"])
+
+    @classmethod
+    def _unmatched_episodes(cls, request: Request, title: str, finished_on: date) -> list[str]:
+        """Return incomplete episodes that a finished release should contain.
+
+        A release title that cannot be parsed yields nothing. For season and
+        series packs, only episodes that had aired by the finish date count.
+        """
+        named = cached_parse_release_coverage(title).episode_number is not None
+        unmatched: list[str] = []
+        for season in sorted(request.seasons, key=lambda item: item.season_number):
+            covered = cls._covered_episode_numbers(
+                title,
+                season.season_number,
+                {episode.episode_number for episode in season.episodes},
+            )
+            for episode in sorted(season.episodes, key=lambda item: item.episode_number):
+                if episode.episode_number not in covered or episode.status in (
+                    RequestStatus.COMPLETED,
+                    RequestStatus.UNRELEASED,
+                ):
+                    continue
+                if named or (episode.air_date is not None and episode.air_date <= finished_on):
+                    unmatched.append(f"S{season.season_number:02d}E{episode.episode_number:02d}")
+        return unmatched
 
     async def _record_disposition(
         self,
