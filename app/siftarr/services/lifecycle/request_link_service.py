@@ -18,9 +18,15 @@ from app.siftarr.services.lifecycle.activity_log_service import ActivityLogServi
 
 # A new Seerr request for media in one of these states means the user wants it
 # again, so the row goes back to PENDING. Episode sync and Plex checks then
-# settle the real state.
+# settle the real state. An UNRELEASED show has no work in progress, but it needs
+# the sync to pick up the episodes of a newly requested season.
 REACTIVATE_ON_LINK_STATUSES: frozenset[RequestStatus] = frozenset(
-    {RequestStatus.DENIED, RequestStatus.FAILED, RequestStatus.COMPLETED}
+    {
+        RequestStatus.DENIED,
+        RequestStatus.FAILED,
+        RequestStatus.COMPLETED,
+        RequestStatus.UNRELEASED,
+    }
 )
 _RESET_EPISODE_STATUSES = (RequestStatus.DENIED, RequestStatus.FAILED)
 

@@ -49,7 +49,11 @@ async def _prepare(ov_req, *_args, **_kwargs):
 
 
 async def _run_import(
-    db, upstream: list[dict[str, Any]], *, deleted_upstream_ids: frozenset[int] = frozenset()
+    db,
+    upstream: list[dict[str, Any]],
+    *,
+    deleted_upstream_ids: frozenset[int] = frozenset(),
+    media_details: dict[str, Any] | None = None,
 ):
     class FakeOverseerrService:
         def __init__(self, settings=None):
@@ -60,6 +64,9 @@ async def _run_import(
 
         async def request_exists(self, request_id):
             return False if request_id in deleted_upstream_ids else None
+
+        async def get_media_details(self, media_type, external_id):
+            return media_details
 
         def normalize_request_status(self, status):
             return str(status).lower()
@@ -178,6 +185,47 @@ async def test_new_request_reactivates_denied_show(session):
     episodes = (await session.execute(select(Episode).order_by(Episode.episode_number))).scalars()
     assert RequestStatus.DENIED not in {ep.status for ep in episodes}
     assert (await session.execute(select(RequestModel))).scalars().all() == [show]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("requested_season", "imported"), [(5, True), (6, True), (4, False)])
+async def test_season_request_for_available_show_depends_on_season(
+    session, requested_season, imported
+):
+    """Seerr keeps a fully owned show "available" when a new season is requested."""
+    show = await _add_request(
+        session, tmdb_id=82596, overseerr_request_id=10, status=RequestStatus.COMPLETED
+    )
+    request = _seerr_request(20, 82596)
+    request["media"]["status"] = "available"
+    request["seasons"] = [{"seasonNumber": requested_season}]
+    # Season 6 has no Seerr row at all until some of it exists.
+    seasons = [
+        {"seasonNumber": 4, "status": "available"},
+        {"seasonNumber": 5, "status": "processing"},
+    ]
+
+    await _run_import(session, [request], media_details={"mediaInfo": {"seasons": seasons}})
+
+    await session.refresh(show)
+    assert (20 in await _links(session)) is imported
+    assert show.status == (RequestStatus.PENDING if imported else RequestStatus.COMPLETED)
+
+
+@pytest.mark.asyncio
+async def test_new_season_request_resyncs_unreleased_show(session):
+    show = await _add_request(
+        session, tmdb_id=82596, overseerr_request_id=10, status=RequestStatus.UNRELEASED
+    )
+    await make_season(session, show, 6, status=RequestStatus.UNRELEASED, episodes=1)
+    await session.commit()
+
+    await _run_import(session, [_seerr_request(20, 82596)])
+
+    # The fake sync marks episodes PENDING, which shows that the resync ran.
+    episode = (await session.execute(select(Episode))).scalar_one()
+    await session.refresh(episode)
+    assert episode.status == RequestStatus.PENDING
 
 
 @pytest.mark.asyncio
