@@ -169,7 +169,7 @@ Business logic and integrations, organized into thematic subpackages:
 
 **`admin/`** — Config, scheduling, polling
 - `settings_service.py` — SettingsStore (DB-backed settings persistence, startup API key generation, runtime env loading, sync success timestamps, Plex SSO claim/token status without exposing token, versioned non-secret settings backup/export/preview/restore), SSE progress, scheduled job helpers/status helpers, Plex rescan/Overseerr import orchestration
-- `scheduler_service.py` — recurring job scheduling via APScheduler using runtime-configurable sync/completion intervals, plus startup catch-up orchestration for stale Overseerr/Plex syncs and the guarded Plex sign-in full-sync trigger used after later admin sign-ins; exposes structured scheduler/job status and manual trigger helpers for Settings; `_check_download_completion()` now also runs the qBit move/retention service; `trigger_download_completion_now()` allows manual invocation from settings with structured result reporting
+- `scheduler_service.py` — recurring job scheduling via APScheduler using runtime-configurable sync/completion intervals, an hourly check for due pending retries, plus startup catch-up orchestration for stale Overseerr/Plex syncs and the guarded Plex sign-in full-sync trigger used after later admin sign-ins; exposes structured scheduler/job status and manual trigger helpers for Settings; `_check_download_completion()` now also runs the qBit move/retention service; `trigger_download_completion_now()` allows manual invocation from settings with structured result reporting
 - `plex_polling_service/` — Plex polling logic; prioritizes recent/downloading requests, supports explicit full reconcile, and provides targeted checks for qBit-finished plus active approved staged/downloading requests waiting on Plex availability
 
 **`dashboard/`** — Dashboard, search, detail views
@@ -200,7 +200,7 @@ Business logic and integrations, organized into thematic subpackages:
 **`lifecycle/`** — Request/media lifecycle and state
 - `lifecycle_service.py` — request lifecycle status transitions (TV DOWNLOADING transitions can be scoped to a release title's episode coverage); 30s TTL stats cache
 - `activity_log_service.py` — activity/audit logging
-- `pending_queue_service.py` — retry pending queue management; supports optional `commit=False` for batched transactions
+- `pending_queue_service.py` — retry pending queue management (retries never give up: daily for the retry window, then weekly; only PENDING/SEARCHING requests are due); supports optional `commit=False` for batched transactions
 - `episode_derive.py` — canonical derivation functions for TV episode/season/request statuses
 - `episode_sync_service.py` — syncing episode availability from Overseerr and Plex
 - `download_completion_service.py` — completion detection via qBit torrent list matching; qBit-finished torrents stay active until targeted Plex checks confirm availability

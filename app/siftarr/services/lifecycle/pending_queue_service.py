@@ -3,9 +3,22 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.siftarr.models.episode import Episode
+from app.siftarr.config import get_settings
 from app.siftarr.models.request import MediaType, Request, RequestStatus
-from app.siftarr.models.season import Season
+
+# Only these statuses still need a search. SEARCHING is included so that a search
+# that crashed part-way is retried instead of staying in that state.
+RETRYABLE_STATUSES = (RequestStatus.PENDING, RequestStatus.SEARCHING)
+SLOW_RETRY_INTERVAL_HOURS = 7 * 24
+
+
+def _next_retry_at(retry_count: int) -> datetime:
+    """Return the next retry time: the normal interval first, then weekly forever."""
+    settings = get_settings()
+    interval_hours = max(settings.retry_interval_hours, 1)
+    if retry_count * interval_hours >= max(settings.max_retry_duration_days, 1) * 24:
+        interval_hours = max(interval_hours, SLOW_RETRY_INTERVAL_HOURS)
+    return datetime.now(UTC) + timedelta(hours=interval_hours)
 
 
 class PendingQueueService:
@@ -13,7 +26,8 @@ class PendingQueueService:
     Service for managing the persistent pending queue directly on Request rows.
 
     The pending queue stores items that need to be retried because
-    no releases passed the rule engine at initial search.
+    no releases passed the rule engine at initial search. Retries never stop;
+    they slow down to weekly after the normal retry window.
     """
 
     def __init__(self, db: AsyncSession):
@@ -22,7 +36,6 @@ class PendingQueueService:
     async def add_to_queue(
         self,
         request_id: int,
-        retry_interval_hours: int = 24,
         error_message: str | None = None,
         commit: bool = True,
     ) -> Request | None:
@@ -31,7 +44,6 @@ class PendingQueueService:
 
         Args:
             request_id: The ID of the request to add
-            retry_interval_hours: Hours until next retry attempt
             error_message: Optional error message from last attempt
             commit: Whether to commit the transaction (caller may batch)
 
@@ -43,26 +55,30 @@ class PendingQueueService:
         if not request:
             return None
 
-        request.next_retry_at = datetime.now(UTC) + timedelta(hours=retry_interval_hours)
+        request.next_retry_at = _next_retry_at(request.retry_count)
         request.rejection_reason = error_message[:500] if error_message else None
         if commit:
             await self.db.commit()
             await self.db.refresh(request)
         return request
 
-    async def get_ready_for_retry(self) -> list[Request]:
+    async def get_ready_for_retry(self, request_id: int | None = None) -> list[Request]:
         """
         Get all pending items that are ready for retry.
 
-        Returns items where next_retry_at <= now.
+        Returns items that still need a search and where next_retry_at <= now.
+        Pass request_id to check a single request.
         """
-        now = datetime.now(UTC)
-        result = await self.db.execute(
+        query = (
             select(Request)
+            .where(Request.status.in_(RETRYABLE_STATUSES))
             .where(Request.next_retry_at.is_not(None))
-            .where(Request.next_retry_at <= now)
+            .where(Request.next_retry_at <= datetime.now(UTC))
             .order_by(Request.next_retry_at)
         )
+        if request_id is not None:
+            query = query.where(Request.id == request_id)
+        result = await self.db.execute(query.execution_options(populate_existing=True))
         return list(result.scalars().all())
 
     async def remove_from_queue(self, request_id: int, commit: bool = True) -> bool:
@@ -86,23 +102,13 @@ class PendingQueueService:
             await self.db.commit()
         return True
 
-    async def mark_retry_failed(
-        self,
-        request_id: int,
-        retry_interval_hours: int = 24,
-        max_retries: int = 7,
-        commit: bool = True,
-    ) -> tuple[bool, bool]:
+    async def mark_retry_failed(self, request_id: int, commit: bool = True) -> None:
         """
-        Mark a retry as failed and check if max retries exceeded.
+        Count a failed retry and schedule the next one.
 
         Args:
             request_id: The request ID
-            max_retries: Maximum number of retries before marking as failed
             commit: Whether to commit the transaction (caller may batch)
-
-        Returns:
-            Tuple of (updated, max_exceeded)
         """
         result = await self.db.execute(
             select(Request)
@@ -111,35 +117,15 @@ class PendingQueueService:
         )
         request = result.scalar_one_or_none()
         if not request:
-            return False, False
+            return
 
         request.retry_count += 1
-
-        if request.retry_count >= max_retries:
-            if request.media_type == MediaType.TV:
-                # For TV, set remaining PENDING episodes to FAILED
-                # instead of setting request.status
-                episodes_result = await self.db.execute(
-                    select(Episode)
-                    .join(Season, Season.id == Episode.season_id)
-                    .where(Season.request_id == request.id)
-                    .where(Episode.status == RequestStatus.PENDING)
-                )
-                pending_eps = list(episodes_result.scalars().all())
-                for ep in pending_eps:
-                    ep.status = RequestStatus.FAILED
-            else:
-                request.status = RequestStatus.FAILED
-            request.next_retry_at = None
-            request.retry_count = 0
-            if commit:
-                await self.db.commit()
-            return True, True
-
-        request.next_retry_at = datetime.now(UTC) + timedelta(hours=retry_interval_hours)
+        request.next_retry_at = _next_retry_at(request.retry_count)
+        # A movie search that crashed leaves SEARCHING behind.
+        if request.media_type == MediaType.MOVIE and request.status == RequestStatus.SEARCHING:
+            request.status = RequestStatus.PENDING
         if commit:
             await self.db.commit()
-        return True, False
 
     async def update_error(self, request_id: int, error_message: str, commit: bool = True) -> bool:
         """Update the last error message for a pending item.

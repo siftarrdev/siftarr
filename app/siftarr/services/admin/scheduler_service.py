@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from math import ceil
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -89,7 +88,7 @@ class SchedulerService:
     Background task scheduler using APScheduler.
 
     Jobs:
-    - Daily retry of pending queue items
+    - Hourly check for pending queue items that are due for retry
     - Polling Overseerr for new approved requests
     """
 
@@ -114,46 +113,21 @@ class SchedulerService:
     def _current_time(self) -> datetime:
         return datetime.now(UTC)
 
-    @staticmethod
-    def _get_retry_interval_hours(runtime_settings: Any) -> int:
-        return max(int(getattr(runtime_settings, "retry_interval_hours", 24)), 1)
-
-    @classmethod
-    def _get_max_retry_attempts(cls, runtime_settings: Any) -> int:
-        retry_interval_hours = cls._get_retry_interval_hours(runtime_settings)
-        max_retry_duration_days = max(
-            int(getattr(runtime_settings, "max_retry_duration_days", 7)),
-            1,
-        )
-        return max(1, ceil((max_retry_duration_days * 24) / retry_interval_hours))
-
     async def _handle_pending_retry_failure(
         self,
         *,
         queue_service: PendingQueueService,
         request_id: int,
-        error_message: str,
-        runtime_settings: Any,
+        error_message: str | None,
     ) -> None:
-        await queue_service.update_error(request_id, error_message, commit=False)
-        _, max_exceeded = await queue_service.mark_retry_failed(
-            request_id,
-            retry_interval_hours=self._get_retry_interval_hours(runtime_settings),
-            max_retries=self._get_max_retry_attempts(runtime_settings),
-            commit=False,
-        )
+        if error_message is not None:
+            await queue_service.update_error(request_id, error_message, commit=False)
+        await queue_service.mark_retry_failed(request_id, commit=False)
         await queue_service.db.commit()
-
-        if max_exceeded:
-            self._logger.warning(
-                "Request %s exceeded retry limit and was marked failed: %s",
-                request_id,
-                error_message,
-            )
-            return
-
         self._logger.info(
-            "Request %s retry failed and was rescheduled: %s", request_id, error_message
+            "Request %s retry failed and was rescheduled: %s",
+            request_id,
+            error_message or "no acceptable release",
         )
 
     def _get_plex_job_state(self, job_name: str) -> PlexJobState:
@@ -303,6 +277,10 @@ class SchedulerService:
         """Process a single pending item."""
         logger = self._logger
         async with self.db_session_factory() as db:
+            # The batch can run for a long time; skip items that changed since it was loaded.
+            if not await PendingQueueService(db).get_ready_for_retry(request.id):
+                return
+
             logger.info(
                 "Processing pending request: request_id=%s title=%s media_type=%s",
                 request.id,
@@ -349,12 +327,14 @@ class SchedulerService:
                         result["status"],
                     )
                 else:
-                    error_message = result.get("message", "Unknown error")
+                    # A "pending" result already stored why nothing was accepted;
+                    # its summary message would replace that detail.
                     await self._handle_pending_retry_failure(
                         queue_service=queue_service,
                         request_id=request.id,
-                        error_message=error_message,
-                        runtime_settings=runtime_settings,
+                        error_message=None
+                        if result["status"] == "pending"
+                        else result.get("message", "Unknown error"),
                     )
             except Exception as e:
                 logger.error("Error processing request %s: %s", request.id, e)
@@ -363,7 +343,6 @@ class SchedulerService:
                     queue_service=queue_service,
                     request_id=request.id,
                     error_message=str(e),
-                    runtime_settings=runtime_settings,
                 )
 
     async def _retry_ready_pending_items(self, *, log_summary: bool = False) -> int:
@@ -373,7 +352,7 @@ class SchedulerService:
             pending_items = await PendingQueueService(db).get_ready_for_retry()
 
             if log_summary and pending_items:
-                logger.info("Daily pending queue retry: processing %s items", len(pending_items))
+                logger.info("Pending queue retry: processing %s items", len(pending_items))
 
             for item in pending_items:
                 try:
@@ -384,7 +363,7 @@ class SchedulerService:
             return len(pending_items)
 
     async def _retry_pending_jobs(self) -> None:
-        """Daily job to retry pending items."""
+        """Hourly job to retry pending items whose next_retry_at has passed."""
         await self._retry_ready_pending_items(log_summary=True)
 
     async def _run_recent_plex_scan_job(self, *, trigger_source: str) -> PlexJobRunResult:
@@ -437,8 +416,14 @@ class SchedulerService:
                 evaluator = UnreleasedEvaluator(db, overseerr)
                 queue_service = PendingQueueService(db)
                 for request in recheck_requests:
+                    was_unreleased = request.status == RequestStatus.UNRELEASED
                     new_status = await evaluator.evaluate_and_apply(request)
-                    if new_status == RequestStatus.PENDING:
+                    # TV verdicts report PENDING even when nothing changed. Queueing
+                    # those again would push their retry back on every recheck.
+                    if new_status == RequestStatus.PENDING and (
+                        was_unreleased or request.next_retry_at is None
+                    ):
+                        request.retry_count = 0
                         await queue_service.add_to_queue(request.id)
                 logger.info("Rechecked %d TV release-state request(s)", len(recheck_requests))
         except Exception:
@@ -598,7 +583,7 @@ class SchedulerService:
 
         self.scheduler.add_job(
             self._retry_pending_jobs,
-            trigger=IntervalTrigger(hours=24),
+            trigger=IntervalTrigger(hours=1),
             id="retry_pending",
             name="Retry pending queue items",
             replace_existing=True,

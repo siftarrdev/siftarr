@@ -48,7 +48,7 @@ class LifecycleService:
     - staged: In staging awaiting approval
     - downloading: Sent to qBittorrent
     - completed: Confirmed in qBittorrent
-    - failed: Max retries exceeded or error
+    - failed: Unused by retries; pending requests are retried indefinitely
     """
 
     def __init__(self, db: AsyncSession):

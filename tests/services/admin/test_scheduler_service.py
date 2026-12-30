@@ -26,6 +26,7 @@ from app.siftarr.services.admin.settings_service import (
     SettingsStore,
     parse_sync_timestamp,
 )
+from app.siftarr.services.lifecycle import pending_queue_service
 from tests.factories import make_episode, make_request, make_season
 from tests.services.admin.conftest import FakeSessionContext
 
@@ -459,70 +460,130 @@ async def test_plex_poll_records_failed_run_state(monkeypatch):
     assert poll_state["metrics_payload"] is None
 
 
+def _use_fake_movie_search(monkeypatch, process_request):
+    """Run scheduler retries against a stubbed movie search with a 7-day daily window."""
+    settings = SimpleNamespace(retry_interval_hours=24, max_retry_duration_days=7)
+    monkeypatch.setattr(scheduler_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(pending_queue_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(scheduler_service, "ProwlarrService", lambda settings: MagicMock())
+    monkeypatch.setattr(scheduler_service, "QbittorrentService", lambda settings: MagicMock())
+
+    class FakeMovieDecisionService:
+        def __init__(self, db, prowlarr, qbittorrent):
+            self.db = db
+
+        async def process_request(self, request_id):
+            return await process_request(self.db, request_id)
+
+    monkeypatch.setattr(scheduler_service, "MovieDecisionService", FakeMovieDecisionService)
+
+
+async def _find_nothing(db, request_id):
+    # Like the real service: queue with the detailed reason, return a summary.
+    await pending_queue_service.PendingQueueService(db).add_to_queue(
+        request_id, error_message="Too small"
+    )
+    return {"status": "pending", "message": "No releases passed rules."}
+
+
+async def _crash(db, request_id):
+    request = await db.get(Request, request_id)
+    request.status = RequestStatus.SEARCHING
+    await db.commit()
+    raise RuntimeError("decision boom")
+
+
 @pytest.mark.parametrize(
-    ("retry_count", "decision", "expected_status", "expected_retry_count", "expected_reason"),
+    ("retry_count", "search", "expected_reason", "expected_days"),
     [
-        pytest.param(
-            1,
-            {"status": "pending", "message": "still blocked"},
-            RequestStatus.FAILED,
-            0,
-            "still blocked",
-            id="max_retry_result_fails_request",
-        ),
-        pytest.param(
-            0,
-            RuntimeError("decision boom"),
-            RequestStatus.PENDING,
-            1,
-            "decision boom",
-            id="exception_reschedules_retry",
-        ),
+        pytest.param(0, _find_nothing, "Too small", 1, id="daily_at_first"),
+        pytest.param(6, _find_nothing, "Too small", 7, id="weekly_after_seventh_failure"),
+        pytest.param(30, _find_nothing, "Too small", 7, id="stays_weekly"),
+        pytest.param(6, _crash, "decision boom", 7, id="crashed_search_stays_pending"),
     ],
 )
-async def test_process_pending_item_retry_outcomes(
-    monkeypatch,
-    session_maker,
-    db,
-    retry_count,
-    decision,
-    expected_status,
-    expected_retry_count,
-    expected_reason,
+async def test_failed_retry_stays_pending_and_is_rescheduled(
+    monkeypatch, session_maker, db, retry_count, search, expected_reason, expected_days
 ):
     now = datetime.now(UTC).replace(tzinfo=None)
     request = await make_request(
         db, next_retry_at=now - timedelta(minutes=1), retry_count=retry_count
     )
     await db.commit()
+    _use_fake_movie_search(monkeypatch, search)
 
-    monkeypatch.setattr(
-        scheduler_service,
-        "get_settings",
-        lambda: SimpleNamespace(retry_interval_hours=24, max_retry_duration_days=2),
-    )
-    monkeypatch.setattr(scheduler_service, "ProwlarrService", lambda settings: MagicMock())
-    monkeypatch.setattr(scheduler_service, "QbittorrentService", lambda settings: MagicMock())
-
-    class FakeMovieDecisionService:
-        def __init__(self, db, prowlarr, qbittorrent):
-            if isinstance(decision, Exception):
-                self.process_request = AsyncMock(side_effect=decision)
-            else:
-                self.process_request = AsyncMock(return_value=decision)
-
-    monkeypatch.setattr(scheduler_service, "MovieDecisionService", FakeMovieDecisionService)
-
-    await SchedulerService(session_maker, logger=MagicMock())._process_pending_item(request)
+    await SchedulerService(session_maker, logger=MagicMock())._retry_pending_jobs()
 
     async with session_maker() as session:
         refreshed = await session.get(Request, request.id)
         assert refreshed is not None
-        assert refreshed.status == expected_status
-        assert refreshed.retry_count == expected_retry_count
+        assert refreshed.status == RequestStatus.PENDING
+        assert refreshed.retry_count == retry_count + 1
         assert refreshed.rejection_reason == expected_reason
-        if expected_status == RequestStatus.FAILED:
-            assert refreshed.next_retry_at is None
+        assert refreshed.next_retry_at is not None
+        delay = refreshed.next_retry_at - now
+        assert timedelta(days=expected_days) <= delay < timedelta(days=expected_days, minutes=1)
+
+
+async def test_retry_job_searches_only_due_requests_that_still_need_one(
+    monkeypatch, session_maker, db
+):
+    now = datetime.now(UTC).replace(tzinfo=None)
+    due = now - timedelta(minutes=1)
+    expected = [
+        (await make_request(db, external_id=status.value, status=status, next_retry_at=due)).id
+        for status in (RequestStatus.PENDING, RequestStatus.SEARCHING)
+    ]
+    await make_request(db, external_id="early", next_retry_at=now + timedelta(minutes=30))
+    for status in (
+        RequestStatus.COMPLETED,
+        RequestStatus.DENIED,
+        RequestStatus.UNRELEASED,
+        RequestStatus.STAGED,
+        RequestStatus.DOWNLOADING,
+    ):
+        await make_request(db, external_id=status.value, status=status, next_retry_at=due)
+    await db.commit()
+
+    searched: list[int] = []
+
+    async def record(session, request_id):
+        searched.append(request_id)
+        return {"status": "pending"}
+
+    _use_fake_movie_search(monkeypatch, record)
+
+    service = SchedulerService(session_maker, logger=MagicMock())
+    await service._retry_pending_jobs()
+    await service._retry_pending_jobs()
+
+    assert sorted(searched) == sorted(expected)
+
+
+@pytest.mark.parametrize("already_queued", [True, False])
+async def test_recheck_does_not_postpone_an_already_queued_show(
+    monkeypatch, session_maker, db, already_queued
+):
+    now = datetime.now(UTC).replace(tzinfo=None)
+    due = now - timedelta(minutes=1) if already_queued else None
+    request = await make_request(
+        db, media_type=MediaType.TV, next_retry_at=due, rejection_reason="Too small"
+    )
+    await db.commit()
+    monkeypatch.setattr(scheduler_service, "get_settings", lambda: SimpleNamespace())
+    monkeypatch.setattr(scheduler_service, "OverseerrService", lambda settings: MagicMock())
+    evaluator = MagicMock()
+    evaluator.evaluate_and_apply = AsyncMock(return_value=RequestStatus.PENDING)
+    monkeypatch.setattr(scheduler_service, "UnreleasedEvaluator", lambda db, overseerr: evaluator)
+
+    await SchedulerService(session_maker, logger=MagicMock())._recheck_unreleased()
+
+    async with session_maker() as session:
+        refreshed = await session.get(Request, request.id)
+        assert refreshed is not None
+        assert refreshed.next_retry_at is not None
+        if already_queued:
+            assert refreshed.next_retry_at == due
+            assert refreshed.rejection_reason == "Too small"
         else:
-            assert refreshed.next_retry_at is not None
-            assert refreshed.next_retry_at >= now + timedelta(hours=23, minutes=59)
+            assert refreshed.next_retry_at > now

@@ -1,6 +1,7 @@
 """Tests for the dashboard page route and the /api/downloads endpoint."""
 
 import json
+from datetime import datetime
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -92,6 +93,20 @@ async def test_request_lands_on_one_tab(db, media_type, status, episode_statuses
         assert stats["completed"] == int("completed_requests" in expected_tabs)
     if "unreleased_requests" in expected_tabs:
         assert context["unreleased_release_dates"][req.id] == "2026-05-01"
+
+
+async def test_pending_tab_shows_why_and_when_it_retries(db):
+    await make_request(
+        db,
+        status=P,
+        rejection_reason="Size <1 GB> too small",
+        next_retry_at=datetime(2030, 1, 2, 3, 4),
+    )
+
+    rendered = (await _render(db)).body.decode()
+
+    assert "Size &lt;1 GB&gt; too small" in rendered
+    assert "Next retry 2030-01-02 03:04" in rendered
 
 
 async def test_pending_tab_shows_tv_completion_progress(db):

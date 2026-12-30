@@ -180,7 +180,7 @@ Most settings can be edited in the UI. Useful environment variables include:
 | `DATABASE_URL` | SQLite under `/data/db/` | Full database URL override. |
 | `STAGING_MODE_ENABLED` | `true` | Stage selected releases before qBittorrent. |
 | `RETRY_INTERVAL_HOURS` | `24` | Pending retry cadence. |
-| `MAX_RETRY_DURATION_DAYS` | `7` | Pending retry window. |
+| `MAX_RETRY_DURATION_DAYS` | `7` | Days of retries at the cadence above. Retries then continue weekly. |
 
 When using an HTTPS reverse proxy, set `SIFTARR_SESSION_HTTPS_ONLY=true` and restart Siftarr. The browser will then send session cookies only over HTTPS. Leave it `false` for HTTP-only local installations; enabling it there prevents browser sessions from working.
 
