@@ -16,7 +16,10 @@ from app.siftarr.models.staged_torrent import (
     STAGED_STATUS_APPROVED,
     StagedTorrent,
 )
-from app.siftarr.services.releases.release_parser import parse_release_title_identity
+from app.siftarr.services.releases.release_parser import (
+    ampersand_title_variants,
+    parse_release_title_identity,
+)
 from app.siftarr.services.utils.torrent_identity import normalize_torrent_name
 
 UNMANAGED_GROUP_TITLE = "Unmanaged"
@@ -43,16 +46,20 @@ def _name_index(torrents: list[StagedTorrent]) -> dict[str, StagedTorrent | None
     return index
 
 
+def _title_keys(title: str | None) -> set[str]:
+    """Return the normalized forms under which a title can be matched."""
+    keys = map(normalize_torrent_name, ampersand_title_variants(title))
+    return {key for key in keys if len(key) >= 2}
+
+
 def build_request_title_index(
     request_info: dict[int, tuple[str | None, Any]],
 ) -> dict[str, int | None]:
     """Map normalized request titles to a request id (``None`` when ambiguous)."""
     index: dict[str, int | None] = {}
     for request_id, (title, _media_type) in request_info.items():
-        normalized = normalize_torrent_name(title)
-        if len(normalized) < 2:
-            continue
-        index[normalized] = request_id if normalized not in index else None
+        for key in _title_keys(title):
+            index[key] = request_id if key not in index else None
     return index
 
 
@@ -64,11 +71,9 @@ def _title_matched_request_id(name: str, title_index: dict[str, int | None]) -> 
     """
     if not title_index:
         return None
-    parsed = parse_release_title_identity(name)
-    normalized = normalize_torrent_name(parsed)
-    if len(normalized) < 2:
-        return None
-    return title_index.get(normalized)
+    keys = _title_keys(parse_release_title_identity(name))
+    request_ids = {title_index[key] for key in keys if key in title_index}
+    return request_ids.pop() if len(request_ids) == 1 else None
 
 
 def match_qbit_torrents(

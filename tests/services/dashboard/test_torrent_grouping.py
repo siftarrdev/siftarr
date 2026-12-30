@@ -269,3 +269,36 @@ def test_group_match_tier_reports_weakest_tier_present(tiers, expected):
     groups = group_matched_torrents(matched, {1: ("Show", MediaType.TV)})
 
     assert groups[0]["match"] == expected
+
+
+@pytest.mark.parametrize(
+    ("request_title", "torrent_name"),
+    [
+        ("Minions & Monsters", "Minions.and.Monsters.2026.1080p"),
+        ("Minions and Monsters", "Minions.&.Monsters.2026.1080p"),
+        ("Minions & Monsters", "Minions.Monsters.2026.1080p"),
+    ],
+)
+def test_title_match_treats_ampersand_as_and(request_title, torrent_name):
+    matched = match_qbit_torrents(
+        [{"hash": "zz", "name": torrent_name}],
+        [],
+        title_index=build_request_title_index({4: (request_title, MediaType.MOVIE)}),
+    )
+
+    assert matched[0]["matched_request_id"] == 4
+
+
+def test_title_match_ignores_ampersand_names_owned_by_two_requests():
+    index = build_request_title_index(
+        {
+            1: ("Minions & Monsters", MediaType.MOVIE),
+            2: ("Minions and Monsters", MediaType.MOVIE),
+        }
+    )
+
+    matched = match_qbit_torrents(
+        [{"hash": "zz", "name": "Minions.&.Monsters.2026.1080p"}], [], title_index=index
+    )
+
+    assert matched[0]["matched_request_id"] is None

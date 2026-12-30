@@ -177,6 +177,21 @@ def normalize_movie_title_identity(title: str | None) -> str:
     return " ".join(normalized.split())
 
 
+def ampersand_title_variants(title: str | None) -> tuple[str, str]:
+    """Return a title with each ``&`` spelled as ``and``, and with it dropped.
+
+    Release names use both spellings.  Titles match when any variants are equal,
+    so a written ``and`` is never optional.
+    """
+    title = title or ""
+    return title.replace("&", " and "), title.replace("&", " ")
+
+
+def _movie_title_identities(title: str | None) -> set[str]:
+    variants = map(normalize_movie_title_identity, ampersand_title_variants(title))
+    return {variant for variant in variants if variant}
+
+
 def _movie_year_token(token: str) -> int | None:
     if re.fullmatch(r"(?:19|20)\d{2}", token):
         return int(token)
@@ -186,19 +201,21 @@ def _movie_year_token(token: str) -> int | None:
 def _movie_year_after_exact_request_title(
     *, request_title: str | None, release_title: str
 ) -> tuple[bool, int | None]:
-    expected_tokens = normalize_movie_title_identity(request_title).split()
-    release_tokens = normalize_movie_title_identity(release_title).split()
-    if not expected_tokens or release_tokens[: len(expected_tokens)] != expected_tokens:
-        return (False, None)
+    for expected in _movie_title_identities(request_title):
+        expected_tokens = expected.split()
+        for release in _movie_title_identities(release_title):
+            release_tokens = release.split()
+            if release_tokens[: len(expected_tokens)] != expected_tokens:
+                continue
 
-    remaining_tokens = release_tokens[len(expected_tokens) :]
-    if not remaining_tokens or remaining_tokens[0] in _MOVIE_QUALITY_IDENTITY_TOKENS:
-        return (True, None)
+            remaining_tokens = release_tokens[len(expected_tokens) :]
+            if not remaining_tokens or remaining_tokens[0] in _MOVIE_QUALITY_IDENTITY_TOKENS:
+                return (True, None)
 
-    release_year = _movie_year_token(remaining_tokens[0])
-    if release_year is None:
-        return (False, None)
-    return (True, release_year)
+            release_year = _movie_year_token(remaining_tokens[0])
+            if release_year is not None:
+                return (True, release_year)
+    return (False, None)
 
 
 def parse_movie_release_identity(release_title: str) -> MovieReleaseIdentity:
@@ -230,8 +247,8 @@ def movie_release_identity_rejection_reason(
 ) -> str | None:
     """Return a rejection reason when a movie release appears to be the wrong title/year."""
     parsed = parse_movie_release_identity(release_title)
-    expected_title = normalize_movie_title_identity(request_title)
-    parsed_title = normalize_movie_title_identity(parsed.title)
+    expected_titles = _movie_title_identities(request_title)
+    parsed_titles = _movie_title_identities(parsed.title)
     exact_title_matches, exact_title_release_year = _movie_year_after_exact_request_title(
         request_title=request_title, release_title=release_title
     )
@@ -248,7 +265,7 @@ def movie_release_identity_rejection_reason(
             )
         return None
 
-    if expected_title and parsed_title and parsed_title != expected_title:
+    if expected_titles and parsed_titles and expected_titles.isdisjoint(parsed_titles):
         return (
             "Movie identity mismatch: release title "
             f"'{parsed.title}' does not match request title '{request_title}'"
