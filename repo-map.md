@@ -208,7 +208,7 @@ Business logic and integrations, organized into thematic subpackages:
 - `download_queue_service.py` — active download deletion/reset workflow: removes qBit torrent data, marks Siftarr torrent discarded, and returns affected movie/TV request state to pending
 - `qbit_move_service.py` — qBit move and retention service: selects eligible completed torrents (managed first, optional unmanaged fallback), computes safe destinations using Siftarr metadata then regex fallback, moves via qBittorrent `set_location(move=True)`, updates move tracking fields on managed torrents, performs retention cleanup (remove old completed torrents by seeding_time, keep files); called from scheduler's download-completion loop
 - `overseerr_sync_service.py` — best-effort lifecycle sync back to Overseerr (approves every linked Seerr request)
-- `request_link_service.py` — one local request per movie/show: finds the row for a media ID, links new Seerr requests, and reactivates denied/failed/completed/unreleased rows
+- `request_link_service.py` — one local request per movie/show: finds the row for a media ID, links new Seerr requests, and reactivates denied/failed/completed/unreleased rows, and shows each row under its newest request's date and requester
 - `unreleased_service.py` — unreleased content handling
 
 **`releases/`** — Release processing and staging

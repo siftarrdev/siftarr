@@ -32,6 +32,7 @@ from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
 from app.siftarr.services.lifecycle.pending_queue_service import PendingQueueService
 from app.siftarr.services.lifecycle.request_link_service import (
     add_overseerr_link,
+    apply_latest_request_info,
     attach_overseerr_request,
     find_request_for_media,
     get_linked_overseerr_request_ids,
@@ -1338,6 +1339,20 @@ async def import_overseerr_requests(
                 prepared.overseerr_request_id is None
                 and prepared.external_id in existing_external_ids
             ):
+                linked_request = await db.scalar(
+                    select(RequestModel)
+                    .join(RequestOverseerrLink, RequestOverseerrLink.request_id == RequestModel.id)
+                    .where(
+                        RequestOverseerrLink.overseerr_request_id == prepared.overseerr_request_id
+                    )
+                )
+                if linked_request is not None:
+                    apply_latest_request_info(
+                        linked_request,
+                        prepared.created_at,
+                        prepared.requester_username,
+                        prepared.requester_email,
+                    )
                 skipped_count += 1
                 continue
 
@@ -1353,6 +1368,12 @@ async def import_overseerr_requests(
             if existing_request is not None and prepared.overseerr_request_id is not None:
                 reactivated = await attach_overseerr_request(
                     db, existing_request, prepared.overseerr_request_id
+                )
+                apply_latest_request_info(
+                    existing_request,
+                    prepared.created_at,
+                    prepared.requester_username,
+                    prepared.requester_email,
                 )
                 # Episode sync rewrites episode statuses, so only resync a row
                 # that was reactivated. Other rows may have downloads in progress.

@@ -1,5 +1,6 @@
 """One local request per movie or show, with every Seerr request linked to it."""
 
+from datetime import datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -41,10 +42,11 @@ async def _prepare(ov_req, *_args, **_kwargs):
         tvdb_id=None,
         title=f"Media {media['tmdbId']}",
         year=None,
-        requester_username=None,
+        requester_username=ov_req.get("requester"),
         requester_email=None,
         overseerr_request_id=ov_req["id"],
         media_details=None,
+        created_at=ov_req.get("created_at"),
     )
 
 
@@ -226,6 +228,36 @@ async def test_new_season_request_resyncs_unreleased_show(session):
     episode = (await session.execute(select(Episode))).scalar_one()
     await session.refresh(episode)
     assert episode.status == RequestStatus.PENDING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_linked", [False, True])
+async def test_show_takes_date_and_requester_of_newest_request(session, already_linked):
+    """Rows linked before this rule existed must also move up the dashboard."""
+    show = await _add_request(
+        session,
+        tmdb_id=82596,
+        overseerr_request_id=68,
+        created_at=datetime(2025, 12, 18),
+        requester_username="first",
+    )
+    if already_linked:
+        await add_overseerr_link(session, show, 396)
+        await session.commit()
+    newest = _seerr_request(396, 82596) | {
+        "created_at": datetime.fromisoformat("2026-12-28T08:52:22+00:00"),
+        "requester": "second",
+    }
+    oldest = _seerr_request(68, 82596) | {
+        "created_at": datetime.fromisoformat("2025-12-18T00:00:00+00:00"),
+        "requester": "first",
+    }
+
+    await _run_import(session, [newest, oldest])
+
+    await session.refresh(show)
+    assert show.created_at.replace(tzinfo=None) == datetime(2026, 12, 28, 8, 52, 22)
+    assert show.requester_username == "second"
 
 
 @pytest.mark.asyncio
