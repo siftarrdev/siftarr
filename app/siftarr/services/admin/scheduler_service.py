@@ -223,7 +223,10 @@ class SchedulerService:
             last_error = result.last_error
             finished_at = self._current_time()
 
-            logger.info(
+            # The recent scan runs every few minutes and usually changes nothing.
+            quiet = job_name == PLEX_RECENT_SCAN_JOB_NAME and not completed_requests
+            logger.log(
+                logging.DEBUG if quiet else logging.INFO,
                 "%s completed via %s; transitioned %d request(s)",
                 job_log_label,
                 trigger_source,

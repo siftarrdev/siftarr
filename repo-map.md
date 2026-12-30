@@ -262,6 +262,7 @@ Tests mirror the service subpackage organization under `tests/services/`:
 
 - `tests/routers/auth/` — auth router coverage (login, plex auth, logout, session info)
 - `tests/routers/auth/test_session_cookies.py` — HTTP response checks for configurable Secure session cookies
+- `tests/test_startup_logging.py` — app, uvicorn, and entrypoint log output after the in-process startup migration
 - `tests/routers/test_webhooks.py` — webhook payload validation and accepted request creation
 - `tests/routers/dashboard/` — dashboard page/API/action coverage, including details controls and SSE search streams
 - `tests/routers/settings/` — settings page, connections, maintenance, and jobs coverage

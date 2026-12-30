@@ -1,5 +1,6 @@
 """Database configuration and session management."""
 
+import logging
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
@@ -47,6 +48,9 @@ def init_engine() -> None:
     engine = create_async_engine(
         settings.database_url,
         echo=False,
+        # Bound values include API tokens and download URLs with passkeys.
+        # Keep them out of exception messages, which get logged.
+        hide_parameters=True,
     )
 
     # Enable SQLite WAL mode and busy timeout for better concurrency.
@@ -103,6 +107,9 @@ def _run_alembic_upgrade_head(sync_url: str) -> None:
 
     config = Config(str(ALEMBIC_INI_PATH))
     config.set_main_option("sqlalchemy.url", sync_url)
+    # Keep the app's logging. A bare process (the container entrypoint) has no
+    # handlers, so alembic.ini configures it and migration output stays visible.
+    config.attributes["configure_logger"] = not logging.getLogger().handlers
     command.upgrade(config, "head")
 
 

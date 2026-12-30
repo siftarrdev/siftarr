@@ -20,7 +20,9 @@ if configured_url == default_sqlalchemy_url or os.getenv("SIFTARR_DB_PATH"):
     sync_url = settings.database_url.replace("+aiosqlite", "")
     config.set_main_option("sqlalchemy.url", sync_url)
 
-if config.config_file_name is not None:
+# In-process callers that already configured logging set this to False, because
+# fileConfig replaces root handlers and disables existing loggers.
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata

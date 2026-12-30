@@ -366,7 +366,7 @@ class PlexService:
     async def get_movie_by_tmdb(self, tmdb_id: int) -> dict[str, Any] | None:
         result = await self.lookup_movie_by_tmdb(tmdb_id)
         if result.item is not None:
-            logger.info(
+            logger.debug(
                 "PlexService: get_movie_by_tmdb(%s) found: %s",
                 tmdb_id,
                 result.item.get("rating_key"),
@@ -392,7 +392,7 @@ class PlexService:
     async def get_show_by_tmdb(self, tmdb_id: int) -> dict[str, Any] | None:
         result = await self.lookup_show_by_tmdb(tmdb_id)
         if result.item is not None:
-            logger.info(
+            logger.debug(
                 "PlexService: get_show_by_tmdb(%s) found: %s",
                 tmdb_id,
                 result.item.get("rating_key"),
@@ -412,7 +412,7 @@ class PlexService:
     async def get_show_by_tvdb(self, tvdb_id: int) -> dict[str, Any] | None:
         result = await self.lookup_show_by_tvdb(tvdb_id)
         if result.item is not None:
-            logger.info(
+            logger.debug(
                 "PlexService: get_show_by_tvdb(%s) found: %s",
                 tvdb_id,
                 result.item.get("rating_key"),
@@ -528,7 +528,7 @@ class PlexService:
     ) -> PlexEpisodeAvailabilityResult:
         """Get episode availability while preserving transient-failure semantics."""
         seasons = await self._get_metadata_children_strict(rating_key)
-        logger.info(
+        logger.debug(
             "PlexService: get_episode_availability(rating_key=%s) found %d season(s)",
             rating_key,
             len(seasons),
@@ -570,7 +570,7 @@ class PlexService:
             )
 
         total_available = sum(1 for v in availability.values() if v)
-        logger.info(
+        logger.debug(
             "PlexService: get_episode_availability(rating_key=%s) total %d/%d episodes available",
             rating_key,
             total_available,
