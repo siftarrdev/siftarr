@@ -135,11 +135,17 @@ class PlexPollingService:
         if not requests:
             return 0
 
+        # A request with a sent torrent may gain some episodes while others stay
+        # pending, e.g. after an operator fixes a Plex match.
+        approved = await self.db.execute(
+            select(StagedTorrent.request_id).where(StagedTorrent.status == "approved")
+        )
         decisions = await self._probe_requests(
             requests,
             phase="poll",
             on_progress=on_progress,
             partial_tv_match=False,
+            partial_tv_ids=set(approved.scalars().all()),
         )
         return await self._apply_decisions(requests, decisions)
 
@@ -289,6 +295,7 @@ class PlexPollingService:
         phase: str,
         on_progress: ProgressCallback | None,
         partial_tv_match: bool,
+        partial_tv_ids: set[int | None] | None = None,
     ) -> list[_PollDecision]:
         active_titles: list[str] = []
         active_lock = asyncio.Lock()
@@ -330,7 +337,7 @@ class PlexPollingService:
             try:
                 return await self._probe_single_request(
                     req,
-                    partial_tv_match=partial_tv_match,
+                    partial_tv_match=partial_tv_match or req.id in (partial_tv_ids or ()),
                     on_detail=emit_detail,
                 )
             except Exception:

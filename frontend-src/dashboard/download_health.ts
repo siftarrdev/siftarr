@@ -13,6 +13,7 @@ interface DownloadHealthProblem {
   coverage_scope?: string | null;
   replacement_available?: boolean;
   original_remains_in_qbit?: boolean;
+  finished_at?: string | null;
 }
 
 interface DownloadHealthResponse {
@@ -52,7 +53,12 @@ function resolveHealthTarget(target: string | Element = '[data-download-health]'
   return document.querySelector(target);
 }
 
+function removedAfterFinish(problem: DownloadHealthProblem): boolean {
+  return problem.status === 'missing' && Boolean(problem.finished_at);
+}
+
 function statusLabel(problem: DownloadHealthProblem): string {
+  if (removedAfterFinish(problem)) return 'Finished downloading, then removed from qBittorrent';
   if (problem.status === 'recovery_eligible') return 'Replacement review available';
   if (problem.status === 'missing') return 'Missing from qBittorrent';
   if (problem.status === 'ambiguous') return 'Title match needs review';
@@ -60,6 +66,7 @@ function statusLabel(problem: DownloadHealthProblem): string {
 }
 
 function ageLabel(problem: DownloadHealthProblem): string {
+  if (removedAfterFinish(problem)) return `finished ${String(problem.finished_at).slice(0, 10)}`;
   if (problem.age_hours === null || problem.age_hours === undefined) return 'Age unavailable';
   return `${Number(problem.age_hours).toFixed(1)}h without progress`;
 }

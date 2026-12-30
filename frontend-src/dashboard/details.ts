@@ -242,6 +242,17 @@ export function ensureDetailsControlHandlers() {
     });
 }
 
+function renderPlexWarning(items) {
+  const warningEl = document.getElementById('request-details-plex-warning');
+  if (!warningEl) return;
+  const list = Array.isArray(items) ? items : [];
+  const dates = list.map((item) => item.finished_on).join(', ');
+  warningEl.textContent = list.length
+    ? `Downloaded, but not found in Plex. Finished ${dates}. Check the Plex match for this title.`
+    : '';
+  warningEl.classList.toggle('hidden', !list.length);
+}
+
 export async function openRequestDetails(requestId, explicitIndex = null, options = {}) {
   if (window.activeDetailsRequestId && window.activeDetailsRequestId !== requestId) {
     cancelLiveDetailsRefresh(window.activeDetailsRequestId);
@@ -309,6 +320,7 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
     tvFullSearchBtn.classList.add('hidden');
   }
   dashboardState.currentTvSeasons = [];
+  renderPlexWarning([]);
   setPoster(null, 'Loading poster');
   // #release-results-header and #release-controls are hidden on mobile by
   // default (the mobile filter chip toggles #release-controls) and shown on
@@ -388,6 +400,7 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
       }
     }
     setPoster(data.overseerr?.poster, data.request.title);
+    renderPlexWarning(data.plex_unmatched);
     if (overseerrLink && data.overseerr?.url) {
       overseerrLink.href = data.overseerr.url;
       overseerrLink.classList.remove('hidden');

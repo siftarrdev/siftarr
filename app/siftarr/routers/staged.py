@@ -562,7 +562,7 @@ async def _mark_torrent_approved_after_qbit(
     else:
         try:
             await approve_overseerr_request_best_effort(
-                db, request, reason="staged_approval_qbit_sent"
+                db, request, reason="staged_approval_qbit_sent", ignore_backoff=True
             )
         except Exception:
             logger.exception(

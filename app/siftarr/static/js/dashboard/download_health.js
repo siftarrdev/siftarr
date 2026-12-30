@@ -17,13 +17,18 @@ function resolveHealthTarget(target = '[data-download-health]') {
   if (typeof target !== 'string') return target;
   return document.querySelector(target);
 }
+function removedAfterFinish(problem) {
+  return problem.status === 'missing' && Boolean(problem.finished_at);
+}
 function statusLabel(problem) {
+  if (removedAfterFinish(problem)) return 'Finished downloading, then removed from qBittorrent';
   if (problem.status === 'recovery_eligible') return 'Replacement review available';
   if (problem.status === 'missing') return 'Missing from qBittorrent';
   if (problem.status === 'ambiguous') return 'Title match needs review';
   return 'Download stalled';
 }
 function ageLabel(problem) {
+  if (removedAfterFinish(problem)) return `finished ${String(problem.finished_at).slice(0, 10)}`;
   if (problem.age_hours === null || problem.age_hours === undefined) return 'Age unavailable';
   return `${Number(problem.age_hours).toFixed(1)}h without progress`;
 }

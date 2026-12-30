@@ -42,6 +42,7 @@ from app.siftarr.services.integrations.qbittorrent_service import QbittorrentSer
 from app.siftarr.services.lifecycle.download_completion_service import (
     download_completed_torrent_ids,
 )
+from app.siftarr.services.lifecycle.download_health_service import DownloadHealthService
 from app.siftarr.services.lifecycle.episode_derive import derive_tv_display_label
 from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
 from app.siftarr.services.lifecycle.unreleased_service import movie_available_from
@@ -237,6 +238,8 @@ async def dashboard(
         valid_downloading_torrent_ids = {t.id for t in downloading_torrents}
         downloading_waiting_plex_torrent_ids &= valid_downloading_torrent_ids
         downloading_waiting_plex_request_ids = legacy_waiting_request_ids
+
+    plex_unmatched = await DownloadHealthService(db).list_unmatched_in_plex()
 
     # Build mapping for replaced torrents to their replacements
     replaced_by_titles: dict[int, str] = {}
@@ -479,6 +482,7 @@ async def dashboard(
             "downloading_waiting_plex_torrent_ids": downloading_waiting_plex_torrent_ids,
             "movie_identity_mismatch_warnings": movie_identity_mismatch_warnings,
             "replaced_by_titles": replaced_by_titles,
+            "plex_unmatched": plex_unmatched,
             "unreleased_requests": unreleased_requests,
             "unreleased_release_dates": unreleased_release_dates,
             "completed_requests": completed_requests,

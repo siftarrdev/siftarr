@@ -270,3 +270,49 @@ class TestMovieReleaseIdentity:
         assert (
             reason == "Movie identity mismatch: release year 2005 does not match request year 2003"
         )
+
+
+@pytest.mark.parametrize(
+    ("request_title", "release_title"),
+    [
+        ("Minions & Monsters", "Minions and Monsters 2026 1080p WEB-DL"),
+        ("Minions and Monsters", "Minions.&.Monsters.2026.1080p.WEB-DL"),
+        ("Minions & Monsters", "Minions.Monsters.2026.1080p.WEB-DL"),
+        ("Minions Monsters", "Minions.&.Monsters.2026.1080p.WEB-DL"),
+        ("Minions & Monsters", "Minions.and.Monsters.1080p.WEB-DL"),
+    ],
+)
+def test_movie_identity_treats_ampersand_as_and(request_title, release_title):
+    assert (
+        movie_release_identity_rejection_reason(
+            request_title=request_title, request_year=2026, release_title=release_title
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_title", "release_title"),
+    [
+        ("Minions & Monsters", "Minions.or.Monsters.2026.1080p"),
+        ("Minions & Monsters", "Minions.and.Monsters.2.2026.1080p"),
+        ("Now and Then", "Now.Then.2026.1080p"),
+        ("Alice in Wonderland", "Alice.in.Wonderl.2026.1080p"),
+        ("Andor", "or.2026.1080p"),
+    ],
+)
+def test_movie_identity_keeps_different_titles_apart(request_title, release_title):
+    assert movie_release_identity_rejection_reason(
+        request_title=request_title, request_year=2026, release_title=release_title
+    )
+
+
+def test_tv_identity_treats_ampersand_as_and():
+    assert (
+        tv_release_identity_rejection_reason(
+            request_title="Georgie & Mandy's First Marriage",
+            request_year=2024,
+            release_title="Georgie.and.Mandys.First.Marriage.S01E01.1080p",
+        )
+        is None
+    )

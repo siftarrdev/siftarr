@@ -384,6 +384,26 @@
                 <p class="text-sm text-gray-500">Loading download health observations...</p>
             </div>
         </section>
+        {% if plex_unmatched %}
+        <section class="card mb-4 p-4" data-plex-unmatched aria-label="Downloaded, but not found in Plex">
+            <h2 class="section-title">Downloaded, but not found in Plex</h2>
+            <p class="section-subtitle mb-3">Check in Plex that each file is matched to the correct title (Fix Match). Siftarr completes the request when Plex finds it. "Mark available in Seerr" does not clear this warning.</p>
+            <div class="space-y-3">
+                {% for item in plex_unmatched %}
+                <article class="rounded border border-amber-700/50 p-3">
+                    <div class="flex flex-wrap items-start justify-between gap-2">
+                        <div class="min-w-0">
+                            <h3 class="font-medium overflow-wrap-anywhere">{{ item.request_title }}</h3>
+                            <p class="text-sm text-amber-300">Finished {{ item.finished_on }}{% if item.episodes %} · {{ item.episodes|length }} episode(s) missing: {{ item.episodes[:5]|join(', ') }}{% if item.episodes|length > 5 %}, …{% endif %}{% endif %}</p>
+                            <p class="text-xs text-gray-500 overflow-wrap-anywhere">{{ item.torrent_title }}</p>
+                        </div>
+                        <button type="button" onclick="openRequestDetails({{ item.request_id }})" class="btn-ghost btn-sm">Details</button>
+                    </div>
+                </article>
+                {% endfor %}
+            </div>
+        </section>
+        {% endif %}
         {# id="downloading-torrent-cards" class="space-y-3 p-3 md:hidden" #}
         <div class="card overflow-hidden">
             <div class="card-header flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -695,6 +715,7 @@
                 <div id="request-details-poster-fallback" class="flex w-14 aspect-[2/3] items-center justify-center rounded-lg border border-gray-700/60 bg-surface-850 p-2 text-center text-gray-600 text-xs shrink-0 lg:w-full">No poster available</div>
                 <div class="min-w-0 flex-1 lg:mt-4 lg:w-full">
                     {# ── Primary action: shows on both breakpoints; .tap-primary sizing on mobile ── #}
+                    <p id="request-details-plex-warning" class="hidden mb-3 rounded border border-amber-700/50 p-3 text-xs text-amber-300"></p>
                     <div class="flex flex-col gap-2">
                         <button id="request-details-search-btn" onclick="searchRequestFromDetails()" class="tap-primary hidden w-full inline-flex items-center justify-center gap-2 rounded-xl bg-brand-600 hover:bg-brand-500 px-4 py-1.5 text-sm font-semibold text-white transition-colors"><svg class="inline w-4 h-4 -mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>Refresh search</button>
                         <button id="request-details-tv-search-btn" onclick="searchTvRequestNew()" class="tap-primary hidden w-full inline-flex items-center justify-center gap-2 rounded-xl bg-brand-600 hover:bg-brand-500 px-4 py-1.5 text-sm font-semibold text-white transition-colors"><svg class="inline w-4 h-4 -mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>Search for new</button>

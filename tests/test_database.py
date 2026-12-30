@@ -9,6 +9,8 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi import FastAPI
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 
 class TestInitDb:
@@ -234,3 +236,28 @@ class TestDatabaseHelpers:
         assert any('revision: str = "f03b57417775"' in text for text in revisions)
         assert any('down_revision: str | None = "f03b57417775"' in text for text in revisions)
         assert any('revision: str = "a1b2c3d4e5f6"' in text for text in revisions)
+
+
+@pytest.mark.asyncio
+async def test_database_errors_do_not_expose_bound_values(tmp_path, monkeypatch):
+    """Database errors are logged, and bound values include tokens and passkeys."""
+    from app.siftarr import database
+
+    for name in ("engine", "async_session_maker", "_engine_initialized", "_IS_SQLITE"):
+        monkeypatch.setattr(database, name, getattr(database, name))
+    database._engine_initialized = False
+    url = f"sqlite+aiosqlite:///{tmp_path / 'errors.db'}"
+    monkeypatch.setattr(database, "get_settings", lambda: SimpleNamespace(database_url=url))
+    database.init_engine()
+    assert database.engine is not None
+
+    try:
+        with pytest.raises(OperationalError) as error:
+            async with database.engine.connect() as connection:
+                await connection.execute(
+                    text("INSERT INTO missing_table VALUES (:value)"), {"value": "s3cret-passkey"}
+                )
+    finally:
+        await database.engine.dispose()
+
+    assert "s3cret-passkey" not in str(error.value)

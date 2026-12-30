@@ -29,6 +29,9 @@ class RequestOverseerrLink(Base):
     overseerr_request_id: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
+    # Set when Seerr has approved this request, so it is not approved again.
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
     request: Mapped[Request] = relationship("Request", back_populates="overseerr_links")
 
     def __repr__(self) -> str:

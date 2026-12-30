@@ -1,7 +1,7 @@
 """Tests for the dashboard page route and the /api/downloads endpoint."""
 
 import json
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -345,3 +345,21 @@ async def test_downloads_api_matches_managed_torrents_unless_request_is_terminal
         assert {t["managed"] for t in groups[0]["torrents"]} == {None}
     assert groups[-1]["unmanaged"] is True
     assert groups[-1]["torrents"][0]["managed"] is None
+
+
+async def test_downloading_tab_warns_about_a_finished_movie_missing_from_plex(db):
+    movie = await make_request(db, status=RequestStatus.DOWNLOADING, title="Stuck Movie")
+    torrent = await make_staged_torrent(db, movie, status="approved")
+    db.add(
+        ActivityLog(
+            request_id=movie.id,
+            event_type=EventType.DOWNLOAD_COMPLETED.value,
+            details=json.dumps({"done_torrents": [{"torrent_id": torrent.id}]}),
+            created_at=datetime(2025, 8, 1, tzinfo=UTC),
+        )
+    )
+
+    body = (await _render(db)).body.decode()
+
+    assert "Downloaded, but not found in Plex" in body
+    assert "Finished 2025-08-01" in body
