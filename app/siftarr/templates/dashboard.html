@@ -4,6 +4,7 @@
 
 {% macro tv_progress_text(progress) %}{% if progress %}{{ progress.seasons_complete }}/{{ progress.seasons_total }} seasons{% else %}-{% endif %}{% endmacro %}
 {% macro tv_progress_detail(progress) %}{% if progress and progress.incomplete_season %}{% set season = progress.incomplete_season %}S{{ '%02d' % season.season_number }}: {{ season.episodes_complete }}/{{ season.episodes_total }} episodes{% endif %}{% endmacro %}
+{% macro retry_info(req) %}{% if req.rejection_reason %}<div class="mt-1 line-clamp-2 overflow-wrap-anywhere text-xs font-normal text-gray-500" title="{{ req.rejection_reason }}">{{ req.rejection_reason }}</div>{% endif %}{% if req.next_retry_at %}<div class="mt-1 text-xs font-normal text-gray-500 tabular-nums">Next retry {{ req.next_retry_at.strftime('%Y-%m-%d %H:%M') }}</div>{% endif %}{% endmacro %}
 
 {% block content %}
 <link rel="stylesheet" href="{{ url_for('static', path='/css/dashboard.css') }}?v={{ static_version }}">
@@ -123,6 +124,7 @@
                                 <div data-card-title class="overflow-wrap-anywhere text-sm font-semibold text-white">{{ req.title }}</div>
                                 <div class="mt-2 flex flex-wrap gap-2 text-xs text-gray-400"><span>{{ req.year or '-' }}</span><span class="capitalize">{{ req.media_type.value }}</span><span>{{ req.requester_username or 'Unknown' }}</span><span>{{ req.created_at.strftime('%Y-%m-%d %H:%M') }}</span><span class="badge {% if req.display_label == 'searching' %}badge-blue{% elif req.display_label in ('pending', 'partial') %}badge-yellow{% elif req.display_label == 'staged' %}badge-cyan{% else %}badge-gray{% endif %}">{{ req.display_label }}</span></div>
                                 {% if req.tv_progress %}<div class="mt-1 text-xs text-gray-400 tabular-nums" data-tv-progress>{{ tv_progress_text(req.tv_progress) }}{% if req.tv_progress.incomplete_season %} · {{ tv_progress_detail(req.tv_progress) }}{% endif %}</div>{% endif %}
+                                {{ retry_info(req) }}
                             </div>
                         </div>
                         <div class="mt-3 grid grid-cols-2 gap-2" onclick="event.stopPropagation()">
@@ -167,7 +169,7 @@
                                 <td class="px-4 py-3.5  text-sm" onclick="event.stopPropagation()">
                                     <input name="request_ids" value="{{ req.id }}" type="checkbox" class="pending-request-checkbox rounded-sm border-gray-600 bg-surface-900 text-brand-500 focus:ring-brand-500">
                                 </td>
-                                <td class="px-4 py-3.5 text-sm font-medium text-white max-w-sm overflow-wrap-anywhere">{{ req.title }}</td>
+                                <td class="px-4 py-3.5 text-sm font-medium text-white max-w-sm overflow-wrap-anywhere">{{ req.title }}{{ retry_info(req) }}</td>
                                 <td class="px-4 py-3.5  text-sm text-gray-500 tabular-nums" data-sort-value="{{ req.year or 0 }}">{{ req.year or '-' }}</td>
                                 <td class="px-4 py-3.5  text-sm capitalize text-gray-400">{{ req.media_type.value }}</td>
                                 <td class="px-4 py-3.5  text-sm text-gray-500 tabular-nums">{{ req.created_at.strftime('%Y-%m-%d %H:%M') }}</td>

@@ -48,7 +48,7 @@ class LifecycleService:
     - staged: In staging awaiting approval
     - downloading: Sent to qBittorrent
     - completed: Confirmed in qBittorrent
-    - failed: Max retries exceeded or error
+    - failed: Unused by retries; pending requests are retried indefinitely
     """
 
     def __init__(self, db: AsyncSession):
@@ -292,14 +292,14 @@ class LifecycleService:
     async def get_release_recheck_requests(self, limit: int = 500) -> list[Request]:
         """Get requests that should be revisited for unreleased/released state.
 
-        Includes TV requests (their status is episode-derived) so they
-        are rechecked alongside movie requests.
+        Includes TV requests, because their status is episode-derived, and
+        PENDING movies, so a movie released too early goes back to UNRELEASED.
         """
         result = await self.db.execute(
             select(Request)
             .where(
                 or_(
-                    Request.status == RequestStatus.UNRELEASED,
+                    Request.status.in_((RequestStatus.UNRELEASED, RequestStatus.PENDING)),
                     Request.media_type == MediaType.TV,
                 )
             )

@@ -1,6 +1,7 @@
 """Tests for the dashboard page route and the /api/downloads endpoint."""
 
 import json
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -92,6 +93,47 @@ async def test_request_lands_on_one_tab(db, media_type, status, episode_statuses
         assert stats["completed"] == int("completed_requests" in expected_tabs)
     if "unreleased_requests" in expected_tabs:
         assert context["unreleased_release_dates"][req.id] == "2026-05-01"
+
+
+async def test_pending_tab_shows_why_and_when_it_retries(db):
+    await make_request(
+        db,
+        status=P,
+        rejection_reason="Size <1 GB> too small",
+        next_retry_at=datetime(2030, 1, 2, 3, 4),
+    )
+
+    rendered = (await _render(db)).body.decode()
+
+    assert "Size &lt;1 GB&gt; too small" in rendered
+    assert "Next retry 2030-01-02 03:04" in rendered
+
+
+async def test_unreleased_movie_shows_digital_date_not_cinema_date(db, monkeypatch):
+    cinema = date.today() + timedelta(days=10)
+    digital = cinema + timedelta(days=60)
+    overseerr = AsyncMock()
+    overseerr.get_media_details.return_value = {
+        "status": "Post Production",
+        "releaseDate": cinema.isoformat(),
+        "releases": {
+            "results": [
+                {
+                    "iso_3166_1": "US",
+                    "release_dates": [
+                        {"type": 3, "release_date": f"{cinema}T00:00:00.000Z"},
+                        {"type": 4, "release_date": f"{digital}T00:00:00.000Z"},
+                    ],
+                }
+            ]
+        },
+    }
+    monkeypatch.setattr(dashboard, "OverseerrService", lambda settings: overseerr)
+    movie = await make_request(db, media_type=MediaType.MOVIE, tmdb_id=1108427, status=U)
+
+    context = (await _render(db)).context
+
+    assert context["unreleased_release_dates"][movie.id] == digital.isoformat()
 
 
 async def test_pending_tab_shows_tv_completion_progress(db):

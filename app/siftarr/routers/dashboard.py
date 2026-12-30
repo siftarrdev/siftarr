@@ -44,6 +44,7 @@ from app.siftarr.services.lifecycle.download_completion_service import (
 )
 from app.siftarr.services.lifecycle.episode_derive import derive_tv_display_label
 from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
+from app.siftarr.services.lifecycle.unreleased_service import movie_available_from
 from app.siftarr.services.releases.release_parser import movie_release_identity_rejection_reason
 from app.siftarr.services.utils.http_client import get_shared_client
 from app.siftarr.templating import configure_templates
@@ -52,15 +53,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["dashboard"])
 templates = configure_templates(Jinja2Templates(directory="app/siftarr/templates"))
-
-
-def _future_date(raw: object, today: date) -> date | None:
-    """Parse the leading ISO date of ``raw``; return it only if after ``today``."""
-    try:
-        parsed = date.fromisoformat(str(raw)[:10])
-    except ValueError:
-        return None
-    return parsed if parsed > today else None
 
 
 def _is_actionable_workflow_torrent(
@@ -349,26 +341,10 @@ async def dashboard(
                 details = await overseerr_service.get_media_details("movie", req_obj.tmdb_id)
                 if not details:
                     return req_obj.id, None
-                candidates: list[date] = []
-                release_date_str = details.get("releaseDate")
-                if release_date_str:
-                    parsed = _future_date(release_date_str, today)
-                    if parsed:
-                        candidates.append(parsed)
-                releases_block = details.get("releases") or {}
-                for result in releases_block.get("results") or []:
-                    for rd in result.get("release_dates") or []:
-                        if rd.get("type") not in {3, 4, 5}:
-                            continue
-                        raw = rd.get("release_date")
-                        if not raw:
-                            continue
-                        parsed = _future_date(raw, today)
-                        if parsed:
-                            candidates.append(parsed)
-                if not candidates:
+                available_from = movie_available_from(details)
+                if available_from is None or available_from <= today:
                     return req_obj.id, None
-                return req_obj.id, min(candidates).isoformat()
+                return req_obj.id, available_from.isoformat()
 
             external_id = req_obj.tmdb_id or req_obj.tvdb_id
             if external_id:

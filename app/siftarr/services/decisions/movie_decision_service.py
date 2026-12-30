@@ -100,8 +100,11 @@ class MovieDecisionService:
         rule_engine = await self._get_rule_engine()
 
         if request.tmdb_id is None:
-            request.status = RequestStatus.FAILED
+            request.status = RequestStatus.PENDING
             await history.fail_run(search_run, "No TMDB ID available for movie")
+            await PendingQueueService(self.db).add_to_queue(
+                request.id, error_message="No TMDB ID available for movie"
+            )
             logger.warning("Movie request %s has no TMDB ID", request_id)
             return {"status": "error", "message": "No TMDB ID available for movie"}
 
@@ -162,7 +165,9 @@ class MovieDecisionService:
             request.status = RequestStatus.PENDING
             await self.db.commit()
 
-            await PendingQueueService(self.db).add_to_queue(request.id)
+            await PendingQueueService(self.db).add_to_queue(
+                request.id, error_message="No releases found"
+            )
             log_evaluations(
                 request=request,
                 event_type="no_results",

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Literal, Protocol
 
 from sqlalchemy import select
@@ -25,7 +25,14 @@ from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
 
 _logger = logging.getLogger(__name__)
 
-_RELEASE_TYPES_AVAILABLE = {3, 4, 5}
+# TMDB release types: 1 premiere, 2 limited theatrical, 3 theatrical, 4 digital,
+# 5 physical, 6 TV. Only home releases produce a good source to download.
+_THEATRICAL_RELEASE_TYPES = {2, 3}
+_HOME_RELEASE_TYPES = {4, 5, 6}
+# Assumed wait after the cinema release when TMDB lists no home release.
+_HOME_RELEASE_FALLBACK = timedelta(days=90)
+# Longest wait after the cinema release, even if TMDB lists a later home release.
+_HOME_RELEASE_MAX_WAIT = timedelta(days=180)
 _TV_UNAIRED_STATUSES = {"Planned", "In Production", "Pilot"}
 # Unreleased detection only treats Plex-confirmed episodes as available; FAILED/DENIED
 # are terminal lifecycle states but do not prove availability for aired episodes.
@@ -55,6 +62,46 @@ def _parse_date(value: str | None) -> date | None:
         return None
 
 
+def _movie_release_entries(details: dict) -> list[tuple[int, date]]:
+    """Return (type, date) for every dated release in every country."""
+    releases = details.get("releases")
+    countries = releases.get("results") if isinstance(releases, dict) else None
+    entries: list[tuple[int, date]] = []
+    for country in countries if isinstance(countries, list) else []:
+        dates = country.get("release_dates") if isinstance(country, dict) else None
+        for entry in dates if isinstance(dates, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            release_type = entry.get("type")
+            parsed = _parse_date(entry.get("release_date"))
+            if isinstance(release_type, int) and parsed is not None:
+                entries.append((release_type, parsed))
+    return entries
+
+
+def movie_available_from(details: dict) -> date | None:
+    """Return the date a movie can realistically be downloaded, or None if undated.
+
+    This is the first digital, physical or TV release in any country. Without
+    one, estimate it from the cinema release.
+    """
+    entries = _movie_release_entries(details)
+    release_date = _parse_date(details.get("releaseDate"))
+    if not entries:
+        return release_date
+
+    home_dates = [day for kind, day in entries if kind in _HOME_RELEASE_TYPES]
+    cinema_dates = [day for kind, day in entries if kind in _THEATRICAL_RELEASE_TYPES]
+    if release_date is not None:
+        cinema_dates.append(release_date)
+
+    if not cinema_dates:
+        return min(home_dates, default=None)
+    if not home_dates:
+        return min(cinema_dates) + _HOME_RELEASE_FALLBACK
+    return min(min(home_dates), min(cinema_dates) + _HOME_RELEASE_MAX_WAIT)
+
+
 def _is_unreleased_movie(
     details: dict | None,
     *,
@@ -63,36 +110,11 @@ def _is_unreleased_movie(
     if details is None:
         return False
 
-    today = today or date.today()
-    status = details.get("status")
-    status_not_released = status != "Released"
-    release_date = _parse_date(details.get("releaseDate"))
-    release_date_missing_or_future = release_date is None or release_date > today
-
-    has_past_avail_release = False
-    releases_block = details.get("releases")
-    if isinstance(releases_block, dict):
-        results = releases_block.get("results")
-        if isinstance(results, list):
-            for country in results:
-                if not isinstance(country, dict):
-                    continue
-                dates = country.get("release_dates")
-                if not isinstance(dates, list):
-                    continue
-                for entry in dates:
-                    if not isinstance(entry, dict):
-                        continue
-                    if entry.get("type") not in _RELEASE_TYPES_AVAILABLE:
-                        continue
-                    parsed = _parse_date(entry.get("release_date"))
-                    if parsed is not None and parsed <= today:
-                        has_past_avail_release = True
-                        break
-                if has_past_avail_release:
-                    break
-
-    return status_not_released and release_date_missing_or_future and not has_past_avail_release
+    available_from = movie_available_from(details)
+    if available_from is None:
+        return details.get("status") != "Released"
+    # TMDB sets "Released" at the cinema release, so the dates take priority.
+    return available_from > (today or date.today())
 
 
 def _is_unreleased_tv_request(
@@ -327,6 +349,22 @@ class UnreleasedEvaluator:
         prefetched_media_details: dict | None = None,
         local_episodes: Iterable[EpisodeLike] | None = None,
     ) -> RequestStatus | None:
+        if (
+            request.media_type == MediaType.MOVIE
+            and request.tmdb_id is not None
+            and prefetched_media_details is None
+        ):
+            prefetched_media_details = await self.overseerr.get_media_details(
+                "movie", request.tmdb_id
+            )
+            if prefetched_media_details is None:
+                # A failed lookup says nothing about the release, so keep the status.
+                _logger.warning(
+                    "UnreleasedEvaluator: no media details for request_id=%s; status unchanged",
+                    request.id,
+                )
+                return None
+
         verdict = await self.evaluate(
             request,
             prefetched_media_details=prefetched_media_details,
