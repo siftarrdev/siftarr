@@ -69,6 +69,11 @@ Always use feature branches and PRs — never push directly to `main`. All 4 qua
 
 Before using `gh` commands (PRs, issues, etc.), verify the active account is correct with `gh auth status`. If the wrong account is active, switch with `gh auth switch -u <username>`.
 
+## Releases
+
+- Versions come from git tags (`vX.Y.Z`). There is no version file to edit.
+- Bump the patch version for each release unless the user asks for a minor or major release.
+
 ## Database guidance
 
 - Production schema changes must use focused, compact Alembic migrations.
