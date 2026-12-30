@@ -23,6 +23,7 @@ from app.siftarr.services.integrations.qbittorrent_service import QbittorrentSer
 from app.siftarr.services.lifecycle.episode_sync_service import EpisodeSyncService
 from app.siftarr.services.lifecycle.request_link_service import (
     add_overseerr_link,
+    apply_latest_request_info,
     attach_overseerr_request,
     find_request_for_media,
     linked_overseerr_request_ids,
@@ -103,6 +104,12 @@ async def receive_overseerr_webhook(
     else:
         external_id = base_external_id
 
+    # Parse created_at from Overseerr webhook
+    created_at = None
+    if payload.request and payload.request.created_at:
+        with contextlib.suppress(ValueError, TypeError):
+            created_at = datetime.fromisoformat(payload.request.created_at.replace("Z", "+00:00"))
+
     # Deduplication: if both mediarequested and mediaapproved fire for the same
     # Overseerr request, skip creating a duplicate.
     if payload.request and payload.request.id:
@@ -118,6 +125,12 @@ async def receive_overseerr_webhook(
         )
         if existing_request is not None:
             reactivated = await attach_overseerr_request(db, existing_request, payload.request.id)
+            apply_latest_request_info(
+                existing_request,
+                created_at,
+                payload.requestedBy.username if payload.requestedBy else None,
+                payload.requestedBy.email if payload.requestedBy else None,
+            )
             await db.commit()
             if reactivated:
                 background_tasks.add_task(process_request_background, existing_request.id)
@@ -141,12 +154,6 @@ async def receive_overseerr_webhook(
     title, year = await extract_media_title_and_year(
         overseerr_service, media_type.value, media_external_id
     )
-
-    # Parse created_at from Overseerr webhook
-    created_at = None
-    if payload.request and payload.request.created_at:
-        with contextlib.suppress(ValueError, TypeError):
-            created_at = datetime.fromisoformat(payload.request.created_at.replace("Z", "+00:00"))
 
     # Create request record
     request = Request(

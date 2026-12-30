@@ -6,6 +6,8 @@ request for media that already has a row links to that row instead of creating
 a duplicate.
 """
 
+from datetime import UTC, datetime
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,9 +20,15 @@ from app.siftarr.services.lifecycle.activity_log_service import ActivityLogServi
 
 # A new Seerr request for media in one of these states means the user wants it
 # again, so the row goes back to PENDING. Episode sync and Plex checks then
-# settle the real state.
+# settle the real state. An UNRELEASED show has no work in progress, but it needs
+# the sync to pick up the episodes of a newly requested season.
 REACTIVATE_ON_LINK_STATUSES: frozenset[RequestStatus] = frozenset(
-    {RequestStatus.DENIED, RequestStatus.FAILED, RequestStatus.COMPLETED}
+    {
+        RequestStatus.DENIED,
+        RequestStatus.FAILED,
+        RequestStatus.COMPLETED,
+        RequestStatus.UNRELEASED,
+    }
 )
 _RESET_EPISODE_STATUSES = (RequestStatus.DENIED, RequestStatus.FAILED)
 
@@ -77,6 +85,31 @@ async def add_overseerr_link(db: AsyncSession, request: Request, overseerr_reque
     if request.overseerr_request_id is None:
         request.overseerr_request_id = overseerr_request_id
     await db.flush()
+
+
+def apply_latest_request_info(
+    request: Request,
+    created_at: datetime | None,
+    requester_username: str | None,
+    requester_email: str | None,
+) -> None:
+    """Show a row under its newest Seerr request.
+
+    The dashboard sorts by request date, so a show that keeps its first date is
+    buried at the bottom of the list when someone requests a new season.
+    """
+    if created_at is None:
+        return
+    if created_at.tzinfo is not None:
+        created_at = created_at.astimezone(UTC).replace(tzinfo=None)
+    current = request.created_at
+    if current.tzinfo is not None:
+        current = current.astimezone(UTC).replace(tzinfo=None)
+    if created_at <= current:
+        return
+    request.created_at = created_at
+    request.requester_username = requester_username
+    request.requester_email = requester_email
 
 
 async def attach_overseerr_request(

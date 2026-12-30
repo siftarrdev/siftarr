@@ -32,6 +32,7 @@ from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
 from app.siftarr.services.lifecycle.pending_queue_service import PendingQueueService
 from app.siftarr.services.lifecycle.request_link_service import (
     add_overseerr_link,
+    apply_latest_request_info,
     attach_overseerr_request,
     find_request_for_media,
     get_linked_overseerr_request_ids,
@@ -1106,6 +1107,31 @@ async def prepare_overseerr_import(
     )
 
 
+async def _has_unavailable_requested_season(
+    ov_req: dict[str, Any], overseerr_service: OverseerrService
+) -> bool:
+    """Return whether a TV request asks for a season that Seerr does not have yet.
+
+    Seerr keeps a fully available show "available" when someone requests a new
+    season, so the show status alone cannot tell whether the request is fulfilled.
+    """
+    media = ov_req.get("media") or {}
+    tmdb_id = media.get("tmdbId")
+    requested = {season.get("seasonNumber") for season in ov_req.get("seasons") or []}
+    if media.get("mediaType") != "tv" or tmdb_id is None or not requested:
+        return False
+    details = await overseerr_service.get_media_details("tv", tmdb_id)
+    if not details:
+        # The request stays unlinked, so the next sync checks it again.
+        return False
+    available = {
+        season.get("seasonNumber")
+        for season in (details.get("mediaInfo") or {}).get("seasons") or []
+        if overseerr_service.normalize_media_status(season.get("status")) == "available"
+    }
+    return not requested <= available
+
+
 async def import_overseerr_requests(
     db,
     runtime_settings,
@@ -1201,7 +1227,13 @@ async def import_overseerr_requests(
         media = ov_req.get("media") or {}
         request_status = overseerr_service.normalize_request_status(ov_req.get("status"))
         media_status = overseerr_service.normalize_media_status(media.get("status"))
-        if request_status in {"pending", "approved"} and media_status != "available":
+        if request_status in {"pending", "approved"} and (
+            media_status != "available"
+            or (
+                ov_req.get("id") not in existing_request_ids
+                and await _has_unavailable_requested_season(ov_req, overseerr_service)
+            )
+        ):
             actionable_requests.append(ov_req)
         await emit(
             build_sse_progress(
@@ -1307,6 +1339,20 @@ async def import_overseerr_requests(
                 prepared.overseerr_request_id is None
                 and prepared.external_id in existing_external_ids
             ):
+                linked_request = await db.scalar(
+                    select(RequestModel)
+                    .join(RequestOverseerrLink, RequestOverseerrLink.request_id == RequestModel.id)
+                    .where(
+                        RequestOverseerrLink.overseerr_request_id == prepared.overseerr_request_id
+                    )
+                )
+                if linked_request is not None:
+                    apply_latest_request_info(
+                        linked_request,
+                        prepared.created_at,
+                        prepared.requester_username,
+                        prepared.requester_email,
+                    )
                 skipped_count += 1
                 continue
 
@@ -1323,8 +1369,14 @@ async def import_overseerr_requests(
                 reactivated = await attach_overseerr_request(
                     db, existing_request, prepared.overseerr_request_id
                 )
+                apply_latest_request_info(
+                    existing_request,
+                    prepared.created_at,
+                    prepared.requester_username,
+                    prepared.requester_email,
+                )
                 # Episode sync rewrites episode statuses, so only resync a row
-                # that was reactivated. An active show already tracks every season.
+                # that was reactivated. Other rows may have downloads in progress.
                 if reactivated:
                     await evaluate_imported_request(
                         db,
