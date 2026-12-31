@@ -1,5 +1,6 @@
 """Tests for ProwlarrService."""
 
+import asyncio
 from unittest.mock import AsyncMock
 
 import httpx
@@ -529,3 +530,21 @@ class TestSeasonSweep:
 
         assert [call["offset"] for call in calls] == [0, 100]
         assert len(result.releases) == 100
+
+
+async def test_trickling_response_hits_the_total_time_limit(
+    monkeypatch, http_stub, prowlarr_service
+):
+    async def trickle():
+        while True:
+            await asyncio.sleep(0.01)
+            yield b" "
+
+    http_stub.reply(httpx.Response(200, content=trickle()))
+    monkeypatch.setattr(ProwlarrService, "TOTAL_TIMEOUT_SECONDS", 0.05)
+
+    async with asyncio.timeout(5):
+        result = await prowlarr_service._search({"query": "x"}, cacheable=False)
+
+    assert result.releases == []
+    assert result.error == "Prowlarr did not finish within 0.05 s"

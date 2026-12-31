@@ -3,6 +3,7 @@
 import functools
 import re
 from dataclasses import dataclass
+from datetime import date
 
 
 @dataclass
@@ -446,3 +447,51 @@ def parse_release_coverage(title: str) -> ParsedReleaseCoverage:
 
 cached_parse_release_coverage = functools.lru_cache(maxsize=4096)(parse_release_coverage)
 """Cached wrapper to avoid repeated parsing of identical release titles."""
+
+
+def episode_numbers_from_title(title: str, season_number: int) -> set[int]:
+    """Return explicit multi-episode numbers from an episode release title."""
+    match = re.search(r"\bS(?P<season>\d{1,2})E(?P<episode>\d{1,3})", title, re.I)
+    if match is None or int(match.group("season")) != season_number:
+        return set()
+    numbers = {int(match.group("episode"))}
+    tail = title[match.end() :]
+    # The lookahead keeps a resolution such as "- 1080p" from reading as a range.
+    tail_match = re.match(r"(?:(?:E\d{1,3}|-\s*E?\d{1,3}(?![0-9pi])))+", tail, re.I)
+    if tail_match is None:
+        return numbers
+    previous = numbers.copy()
+    for token in re.finditer(r"(?P<range>-\s*E?|E)(?P<number>\d{1,3})", tail_match.group(0), re.I):
+        number = int(token.group("number"))
+        if token.group("range").lstrip().startswith("-"):
+            numbers.update(range(min(previous), number + 1))
+        else:
+            numbers.add(number)
+        previous = numbers.copy()
+    return numbers
+
+
+def named_episode_numbers(title: str) -> set[int]:
+    """Return the episode numbers an episode release names; empty for packs."""
+    coverage = cached_parse_release_coverage(title)
+    if coverage.episode_number is None or coverage.season_number is None:
+        return set()
+    return episode_numbers_from_title(title, coverage.season_number) | {coverage.episode_number}
+
+
+def aired_after(air_date: date | None, grabbed_on: date | None) -> bool:
+    """Return whether an episode aired after a torrent was picked.
+
+    A season or series pack picked before an episode aired cannot contain it.
+    """
+    return air_date is not None and grabbed_on is not None and air_date > grabbed_on
+
+
+def title_covers_episode(title: str, season_number: int, episode_number: int) -> bool:
+    """Return whether a release title covers this episode. Unparsed titles cover nothing."""
+    coverage = cached_parse_release_coverage(title)
+    if coverage.episode_number is not None:
+        return coverage.season_number == season_number and episode_number in named_episode_numbers(
+            title
+        )
+    return coverage.is_complete_series or season_number in coverage.season_numbers

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -47,7 +46,10 @@ from app.siftarr.services.lifecycle.episode_derive import (
     derive_season_status,
 )
 from app.siftarr.services.releases.release_disposition_service import ReleaseDispositionService
-from app.siftarr.services.releases.release_parser import cached_parse_release_coverage
+from app.siftarr.services.releases.release_parser import (
+    cached_parse_release_coverage,
+    episode_numbers_from_title,
+)
 from app.siftarr.services.utils.torrent_identity import (
     normalize_torrent_name,
     parse_qbit_progress,
@@ -652,28 +654,7 @@ class DownloadHealthService:
         recorded.expires_at = cooldown_until
         return cooldown_until
 
-    @staticmethod
-    def _episode_numbers_from_title(title: str, season_number: int) -> set[int]:
-        """Return explicit multi-episode numbers from an episode release title."""
-        match = re.search(r"\bS(?P<season>\d{1,2})E(?P<episode>\d{1,3})", title, re.I)
-        if match is None or int(match.group("season")) != season_number:
-            return set()
-        numbers = {int(match.group("episode"))}
-        tail = title[match.end() :]
-        tail_match = re.match(r"(?:(?:E\d{1,3}|-\s*E?\d{1,3}))+", tail, re.I)
-        if tail_match is None:
-            return numbers
-        previous = numbers.copy()
-        for token in re.finditer(
-            r"(?P<range>-\s*E?|E)(?P<number>\d{1,3})", tail_match.group(0), re.I
-        ):
-            number = int(token.group("number"))
-            if token.group("range").lstrip().startswith("-"):
-                numbers.update(range(min(previous), number + 1))
-            else:
-                numbers.add(number)
-            previous = numbers.copy()
-        return numbers
+    episode_numbers_from_title = staticmethod(episode_numbers_from_title)
 
     @classmethod
     def _covered_episode_numbers(
@@ -687,7 +668,7 @@ class DownloadHealthService:
             return requested_numbers.copy()
         if coverage.episode_number is None or coverage.season_number != season_number:
             return set()
-        return cls._episode_numbers_from_title(title, season_number).intersection(requested_numbers)
+        return cls.episode_numbers_from_title(title, season_number).intersection(requested_numbers)
 
     @classmethod
     def _reset_request_scope(cls, request: Request, title: str) -> dict[str, object]:

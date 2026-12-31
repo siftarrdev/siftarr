@@ -65,6 +65,7 @@ class TVSearchData:
     known_total_seasons: int | None = None
     scope: dict[str, object] | None = None
     error: str | None = None
+    warning: str | None = None
 
 
 def serialize_request_details_response(data: RequestDetailsData) -> dict[str, object]:
@@ -120,6 +121,8 @@ def serialize_tv_search_response(data: TVSearchData) -> dict[str, object]:
         payload["scope"] = data.scope
     if data.error is not None:
         payload["error"] = data.error
+    if data.warning is not None:
+        payload["warning"] = data.warning
     if data.known_total_seasons is not None:
         payload["known_total_seasons"] = data.known_total_seasons
     return payload

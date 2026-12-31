@@ -133,7 +133,9 @@ export function filterTabByInput(inputId) {
 export function filterReleaseCards() {
   const filterEl = document.getElementById('release-filter-input');
   const releasesContainer = document.getElementById('request-details-releases');
-  if (!filterEl || !releasesContainer) return;
+  // TV results are re-filtered by the server reload in details.ts; a flat list
+  // here would discard the accordion and its open rows.
+  if (!filterEl || !releasesContainer || window.currentRequestMediaType === 'tv') return;
   const filter = filterEl.value.toLowerCase();
   releasesContainer.innerHTML =
     '<ul class="divide-y divide-gray-700/40">' +

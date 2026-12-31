@@ -3,9 +3,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.siftarr.models.episode import Episode
 from app.siftarr.models.request import MediaType, Request, RequestStatus
-from app.siftarr.models.season import Season
 from app.siftarr.services.integrations.qbittorrent_service import QbittorrentService
 from app.siftarr.services.lifecycle.download_queue_service import DownloadQueueService
 
@@ -79,28 +77,3 @@ async def test_delete_download_lookup_failure_keeps_torrent_and_request_unchange
     assert torrent.status == "approved"
     assert torrent.moved_path == "/tmp/file"
     assert request.status == RequestStatus.DOWNLOADING
-
-
-def test_reset_tv_covered_episodes_only_resets_matching_non_completed():
-    request = Request(
-        external_id="req-tv",
-        media_type=MediaType.TV,
-        title="Show",
-        status=RequestStatus.DOWNLOADING,
-    )
-    season = Season(season_number=1, status=RequestStatus.DOWNLOADING)
-    ep1 = Episode(episode_number=1, status=RequestStatus.COMPLETED)
-    ep2 = Episode(episode_number=2, status=RequestStatus.DOWNLOADING)
-    ep3 = Episode(episode_number=3, status=RequestStatus.DOWNLOADING)
-    season.episodes = [ep1, ep2, ep3]
-    request.seasons = [season]
-
-    DownloadQueueService(AsyncMock(), AsyncMock())._reset_tv_covered_episodes(
-        request, "Show.S01E02.1080p"
-    )
-
-    assert [ep1.status, ep2.status, ep3.status] == [
-        RequestStatus.COMPLETED,
-        RequestStatus.PENDING,
-        RequestStatus.DOWNLOADING,
-    ]

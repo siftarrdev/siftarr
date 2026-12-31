@@ -59,6 +59,19 @@ class MovieDecisionService:
         return await get_rule_engine(self.db, MediaType.MOVIE.value)
 
     async def process_request(self, request_id: int) -> dict:
+        """Process a movie request; see ``_process_request``.
+
+        A search that raises or is cancelled still finalizes its search run.
+        """
+        self._run_id: int | None = None
+        try:
+            return await self._process_request(request_id)
+        except BaseException as exc:
+            if self._run_id is not None:
+                await SearchHistoryService(self.db).abandon_run(self._run_id, exc)
+            raise
+
+    async def _process_request(self, request_id: int) -> dict:
         """
         Process a movie request through the decision workflow.
 
@@ -87,6 +100,7 @@ class MovieDecisionService:
             search_mode="movie",
             scope={"media_type": "movie", "tmdb_id": request.tmdb_id, "year": request.year},
         )
+        self._run_id = search_run.id
         await self.db.commit()
 
         logger.info(
@@ -149,6 +163,7 @@ class MovieDecisionService:
             return {
                 "status": "pending",
                 "message": f"Search failed: {search_result.error}, added to pending queue",
+                "search_failed": search_result.error,
             }
 
         if search_result.releases:

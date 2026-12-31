@@ -27,6 +27,8 @@
 @layer base {
     body {
         @apply font-sans antialiased;
+        padding-left: env(safe-area-inset-left);
+        padding-right: env(safe-area-inset-right);
     }
 }
 

@@ -31,11 +31,8 @@ export function scheduleLiveDetailsRefresh(requestId) {
     if (!state.pending || modal.classList.contains('hidden') || window.activeDetailsRequestId !== requestId) return;
     state.pending = false;
     state.inFlight = true;
-    const scrollTop = modal.scrollTop;
     try {
       await openRequestDetails(requestId, dashboardState.currentDetailsIndex, { preserveUiState: true });
-      if (!modal.classList.contains('hidden') && window.activeDetailsRequestId === requestId)
-        modal.scrollTop = scrollTop;
     } finally {
       state.inFlight = false;
       if (state.pending) scheduleLiveDetailsRefresh(requestId);
@@ -166,9 +163,34 @@ function reloadDetailsWithControls(debounceMs = 0) {
   }
 }
 export function setDetailsScope(requestId, scope) {
-  const controls = getDetailsControls(requestId);
-  controls.scope = scope;
-  applyLocalReleaseSort();
+  getDetailsControls(requestId).scope = scope;
+  window.showDetailsTab?.(requestId, scope);
+}
+export function syncSearchButtons() {
+  const requestId = dashboardState.currentRequestId;
+  const search = window.getSearchState?.('request:' + requestId);
+  const busy = search?.state === 'running' || search?.state === 'queued';
+  const notice = document.getElementById('request-details-search-error');
+  if (notice) {
+    const label = { failed: 'Search failed: ', partial: 'Search incomplete: ' }[search?.state];
+    notice.textContent = label ? label + search.message : '';
+    notice.classList.toggle('hidden', !label);
+  }
+  ['request-details-search-btn', 'request-details-tv-search-btn', 'request-details-tv-full-search-btn'].forEach(
+    (id) => {
+      const button = document.getElementById(id);
+      if (!button) return;
+      if (busy) {
+        if (button.dataset.idleHtml === undefined) button.dataset.idleHtml = button.innerHTML;
+        button.disabled = true;
+        button.textContent = search.state === 'queued' ? 'Queued' : 'Searching...';
+      } else if (button.dataset.idleHtml !== undefined) {
+        button.disabled = false;
+        button.innerHTML = button.dataset.idleHtml;
+        delete button.dataset.idleHtml;
+      }
+    },
+  );
 }
 export function ensureDetailsControlHandlers() {
   if (detailsControlHandlersReady) return;
@@ -250,9 +272,6 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
     }
   }
   updateNavigationButtons();
-  const timelineWasOpen = preserveUiState ? !!document.getElementById('request-details-timeline')?.open : false;
-  const preservedDetailsState =
-    preserveUiState && window.captureDetailsAccordionState ? window.captureDetailsAccordionState() : null;
   if (!preserveUiState) {
     title.textContent = 'Loading...';
     meta.textContent = '';
@@ -262,44 +281,31 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
     const statsEl = document.getElementById('request-details-stats');
     if (statsEl) statsEl.innerHTML = '';
   }
-  if (overseerrLink) {
-    overseerrLink.classList.add('hidden');
-    overseerrLink.removeAttribute('href');
-  }
-  if (refreshPlexBtn) {
-    refreshPlexBtn.classList.add('hidden');
-  }
-  if (seerrAvailableBtn) {
-    seerrAvailableBtn.classList.add('hidden');
-  }
-  if (searchBtn) {
-    searchBtn.classList.add('hidden');
-  }
-  if (tvSearchBtn) {
-    tvSearchBtn.classList.add('hidden');
-  }
-  if (tvFullSearchBtn) {
-    tvFullSearchBtn.classList.add('hidden');
-  }
-  dashboardState.currentTvSeasons = [];
-  renderPlexWarning([]);
-  setPoster(null, 'Loading poster');
-  document.getElementById('release-controls').classList.add('hidden');
-  const mobileFilterChip = document.querySelector('[onclick="toggleMobileFilter()"]');
-  if (mobileFilterChip) {
-    mobileFilterChip.setAttribute('aria-expanded', 'false');
-  }
   if (!preserveUiState) {
+    if (overseerrLink) {
+      overseerrLink.classList.add('hidden');
+      overseerrLink.removeAttribute('href');
+    }
+    [refreshPlexBtn, seerrAvailableBtn, searchBtn, tvSearchBtn, tvFullSearchBtn].forEach((button) =>
+      button?.classList.add('hidden'),
+    );
+    dashboardState.currentTvSeasons = [];
+    renderPlexWarning([]);
+    setPoster(null, 'Loading poster');
+    document.getElementById('release-controls').classList.add('hidden');
+    document.querySelector('[onclick="toggleMobileFilter()"]')?.setAttribute('aria-expanded', 'false');
     releases.innerHTML = '<div class="text-gray-500 text-sm">Loading search results...</div>';
-  }
-  const cacheIndicatorInit = document.getElementById('release-cache-indicator');
-  if (cacheIndicatorInit) cacheIndicatorInit.classList.add('hidden');
-  if (!preserveUiState) {
+    delete releases.dataset.requestId;
+    releases.scrollTop = 0;
+    document.getElementById('release-cache-indicator')?.classList.add('hidden');
     resetDetailsControls(requestId, { updateInputs: true });
     delete detailsAutoSearchStarted[requestId];
   }
-  if (modal.classList.contains('hidden')) closeActivityPanel();
+  const opening = modal.classList.contains('hidden');
+  if (opening) closeActivityPanel();
   modal.classList.remove('hidden');
+  document.body.classList.add('details-modal-open');
+  if (opening) document.getElementById('request-details-panel')?.focus();
   try {
     const response = await fetch(buildDetailsUrl(requestId));
     if (!response.ok) {
@@ -308,10 +314,12 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
     const data = await response.json();
     if (window.detailsLoadToken !== loadToken) return;
     title.textContent = data.request.title;
+    const isTv = data.request.media_type === 'tv';
+    const statusText = (isTv && window.showCountsText?.(data)) || String(data.request.status || '').replace(/_/g, ' ');
     const subtitleSegments = [
       data.request.year ? escapeHtml(String(data.request.year)) : '',
-      data.request.media_type ? escapeHtml(String(data.request.media_type)) : '',
-      data.request.status ? escapeHtml(String(data.request.status).replace(/_/g, ' ')) : '',
+      data.request.media_type ? (isTv ? 'TV' : escapeHtml(String(data.request.media_type))) : '',
+      escapeHtml(statusText),
     ].filter(Boolean);
     meta.textContent = subtitleSegments.join(' · ');
     overview.textContent = data.overseerr?.overview || 'No synopsis available.';
@@ -326,10 +334,7 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
         items.push(
           `<span class="badge badge-gray">${escapeHtml(String(data.request.media_type).toUpperCase())}</span>`,
         );
-      if (data.request.status)
-        items.push(
-          `<span class="badge badge-gray">${escapeHtml(String(data.request.status).replace(/_/g, ' '))}</span>`,
-        );
+      if (statusText) items.push(`<span class="badge badge-gray">${escapeHtml(statusText)}</span>`);
       metaRow.innerHTML = items.join('');
     }
     const releaseDateEl = document.getElementById('request-details-release-date');
@@ -348,21 +353,17 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
       overseerrLink.href = data.overseerr.url;
       overseerrLink.classList.remove('hidden');
     }
-    if (data.request.media_type === 'tv' && refreshPlexBtn) {
-      refreshPlexBtn.classList.remove('hidden');
-    }
-    if (seerrAvailableBtn && data.overseerr?.status !== 'available') {
-      seerrAvailableBtn.classList.remove('hidden');
-    }
-    if (data.request.media_type === 'movie' && searchBtn) {
-      searchBtn.classList.remove('hidden');
-    }
-    if (data.request.media_type === 'tv' && tvSearchBtn) {
-      tvSearchBtn.classList.remove('hidden');
-    }
-    if (data.request.media_type === 'tv' && tvFullSearchBtn) {
-      tvFullSearchBtn.classList.remove('hidden');
-    }
+    refreshPlexBtn?.classList.toggle('hidden', !isTv);
+    seerrAvailableBtn?.classList.toggle('hidden', data.overseerr?.status === 'available');
+    searchBtn?.classList.toggle('hidden', data.request.media_type !== 'movie');
+    tvSearchBtn?.classList.toggle('hidden', !isTv);
+    tvFullSearchBtn?.classList.toggle('hidden', !isTv);
+    const sameView = preserveUiState && releases.dataset.requestId === String(requestId);
+    const preservedDetailsState =
+      sameView && window.captureDetailsAccordionState ? window.captureDetailsAccordionState() : null;
+    const scrollTop = sameView ? releases.scrollTop : 0;
+    const timelineWasOpen = preserveUiState ? !!document.getElementById('request-details-timeline')?.open : false;
+    const focusedId = releases.contains(document.activeElement) ? document.activeElement.id : '';
     dashboardState.currentReleases = data.releases || [];
     window.currentDetailsData = data;
     dashboardState.currentRequestId = data.request.id;
@@ -396,9 +397,15 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
       } else {
         if (cacheIndicator) cacheIndicator.classList.add('hidden');
         releases.innerHTML =
-          '<div class="text-gray-500 text-sm">No cached search results yet. Use Refresh Search to search indexers.</div>';
+          window.getSearchState?.('request:' + requestId)?.state === 'failed'
+            ? ''
+            : '<div class="text-gray-500 text-sm">No cached search results yet. Use Refresh Search to search indexers.</div>';
       }
     }
+    releases.dataset.requestId = String(requestId);
+    releases.scrollTop = scrollTop;
+    if (focusedId) document.getElementById(focusedId)?.focus({ preventScroll: true });
+    syncSearchButtons();
     applyDetailsControls(data.release_controls || {});
     updateReleaseCountText(data);
     dashboardState.currentRequestTimeline = data.timeline || [];
@@ -415,6 +422,10 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
     }
   } catch (err) {
     if (window.detailsLoadToken !== loadToken) return;
+    if (preserveUiState && releases.dataset.requestId === String(requestId)) {
+      window.showToast?.('Could not refresh details: ' + (err.message || 'Unknown error'));
+      return;
+    }
     title.textContent = 'Error loading details';
     meta.textContent = err.message || 'Unknown error';
     overview.textContent = '';
@@ -431,7 +442,7 @@ export function renderDetailsStats(data) {
   const rejected = releases.filter((r) => r && !r.passed).length;
   const stagedCount =
     Array.isArray(data.active_staged_torrents) && data.active_staged_torrents.length
-      ? data.active_staged_torrents.length
+      ? data.active_staged_torrents.filter((t) => t.status !== 'approved').length
       : data.active_staged_torrent
         ? 1
         : 0;
@@ -573,77 +584,35 @@ export function chooseLargeTvSearch(choice) {
 export async function searchTvRequest(mode = 'new', _options = {}) {
   if (!dashboardState.currentRequestId) return;
   const requestId = dashboardState.currentRequestId;
+  const key = 'request:' + requestId;
   const fullSearch = mode === 'full';
-  const btn = document.getElementById(
-    fullSearch ? 'request-details-tv-full-search-btn' : 'request-details-tv-search-btn',
-  );
-  const otherBtn = document.getElementById(
-    fullSearch ? 'request-details-tv-search-btn' : 'request-details-tv-full-search-btn',
-  );
-  if (window.isTvScopeSearchRunning || btn?.disabled || otherBtn?.disabled) return;
-  window.isTvScopeSearchRunning = true;
-  const originalText = btn ? btn.innerHTML : '';
-  const restoreButtons = function () {
-    window.isTvScopeSearchRunning = false;
-    if (btn?.isConnected) {
-      btn.disabled = false;
-      btn.innerHTML = originalText || (fullSearch ? 'Full search' : 'Search for new');
-    }
-    if (otherBtn?.isConnected) otherBtn.disabled = false;
-  };
-  if (btn) btn.disabled = true;
-  if (otherBtn) otherBtn.disabled = true;
-  let searchChoice;
-  try {
-    searchChoice = await confirmLargeTvSearch(requestId);
-  } catch (error) {
-    restoreButtons();
-    throw error;
-  }
-  if (searchChoice === 'none') {
-    restoreButtons();
-    return;
-  }
-  if (searchChoice === 'packs') {
-    try {
-      await window.searchAllSeasonPacks(requestId);
-    } finally {
-      restoreButtons();
-    }
-    return;
-  }
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = 'Searching...';
-  }
-  if (otherBtn) otherBtn.disabled = true;
+  if (window.isTvScopeSearchRunning || window.isSearchPending?.(key)) return;
   const modeLabel = fullSearch ? 'Full search' : 'Search for new';
   const detailsTitle = document.getElementById('request-details-title')?.textContent?.trim() || modeLabel;
+  window.isTvScopeSearchRunning = true;
+  try {
+    const searchChoice = await confirmLargeTvSearch(requestId);
+    if (searchChoice === 'none') return;
+    if (searchChoice === 'packs') {
+      await window.searchAllSeasonPacks(requestId);
+      return;
+    }
+  } finally {
+    window.isTvScopeSearchRunning = false;
+  }
   const streamUrl =
     '/requests/' + requestId + '/search/stream?search_mode=' + encodeURIComponent(fullSearch ? 'full' : 'new');
   window.startTvSearchProgress(
     streamUrl,
     modeLabel + ': ' + detailsTitle,
     async function (data) {
-      if (!data || data.reload_details !== false) {
-        if (window.activeDetailsRequestId === requestId) {
-          await reloadOpenDetailsIfActive(requestId);
-        }
-      }
-      if (btn) {
-        btn.disabled = false;
-        btn.innerHTML = originalText || modeLabel;
-      }
-      if (otherBtn) otherBtn.disabled = false;
+      if (!data || data.reload_details !== false) await reloadOpenDetailsIfActive(requestId);
     },
-    function () {
-      if (btn) {
-        btn.disabled = false;
-        btn.innerHTML = originalText || modeLabel;
-      }
-      if (otherBtn) otherBtn.disabled = false;
+    async function (data) {
+      if (data?.phase !== 'cancelled') await reloadOpenDetailsIfActive(requestId);
     },
     '/requests/' + requestId + '/search/cancel',
+    { key },
   );
 }
 export async function searchTvRequestNew(options = {}) {
@@ -653,20 +622,22 @@ export async function searchTvRequestFull(options = {}) {
   return searchTvRequest('full', options);
 }
 export async function refreshPlexAndReload() {
-  if (!dashboardState.currentRequestId) return;
+  const requestId = dashboardState.currentRequestId;
+  if (!requestId) return;
   const btn = document.getElementById('request-details-refresh-plex');
   if (btn) {
     btn.disabled = true;
     btn.textContent = 'Refreshing...';
   }
   try {
-    const response = await fetch('/requests/' + dashboardState.currentRequestId + '/refresh-plex', { method: 'POST' });
+    const response = await fetch('/requests/' + requestId + '/refresh-plex', { method: 'POST' });
     if (!response.ok) {
       throw new Error('Server error: ' + response.status);
     }
-    await openRequestDetails(dashboardState.currentRequestId, dashboardState.currentDetailsIndex);
+    await reloadOpenDetailsIfActive(requestId);
   } catch (err) {
     console.error('Plex refresh failed:', err);
+  } finally {
     if (btn) {
       btn.disabled = false;
       btn.textContent = 'Refresh Plex';
@@ -743,21 +714,17 @@ export async function submitSeerrAvailable() {
     }
     closeSeerrAvailableModal();
     if (window.showToast) window.showToast(payload.message || 'Marked available in Seerr');
-    await openRequestDetails(requestId, dashboardState.currentDetailsIndex, { preserveUiState: true });
+    await reloadOpenDetailsIfActive(requestId);
   } catch (err) {
     setSeerrModalError(err instanceof Error ? err.message : 'Could not mark available in Seerr');
     if (submitBtn) submitBtn.disabled = false;
   }
 }
 export async function searchRequestFromDetails() {
-  if (!dashboardState.currentRequestId) return;
-  const btn = document.getElementById('request-details-search-btn');
-  const originalText = btn ? btn.innerHTML : '';
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = 'Searching...';
-  }
+  const requestId = dashboardState.currentRequestId;
+  if (!requestId) return;
   const detailsTitle = document.getElementById('request-details-title')?.textContent?.trim();
+  if (window.isSearchPending?.('request:' + requestId)) return;
   const releasesContainer = document.getElementById('request-details-releases');
   if (releasesContainer) {
     releasesContainer.innerHTML = window.renderMovieSearchLoadingState();
@@ -766,15 +733,16 @@ export async function searchRequestFromDetails() {
   if (cacheInd) {
     cacheInd.classList.add('hidden');
   }
-  window.startSearchProgress(dashboardState.currentRequestId, detailsTitle, async function () {
-    await openRequestDetails(dashboardState.currentRequestId, dashboardState.currentDetailsIndex, {
-      preserveUiState: true,
-    });
-    if (btn) {
-      btn.disabled = false;
-      btn.innerHTML = originalText || 'Refresh Search';
+  const onSettled = async function () {
+    try {
+      await reloadOpenDetailsIfActive(requestId);
+    } finally {
+      if (dashboardState.currentRequestId === requestId) {
+        releasesContainer?.querySelector('.dashboard-details-search-loading')?.remove();
+      }
     }
-  });
+  };
+  window.startSearchProgress(requestId, detailsTitle, onSettled, onSettled);
 }
 function renderTimeline(timelineData, options = {}) {
   const container = document.getElementById('request-details-timeline');
@@ -950,6 +918,7 @@ Object.assign(window, {
   searchTvRequestFull,
   searchTvRequestNew,
   setDetailsScope,
+  syncSearchButtons,
   toggleActivityPanel,
   toggleMobileFilter,
   updateReleaseCountText,

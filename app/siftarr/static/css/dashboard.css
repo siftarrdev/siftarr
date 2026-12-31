@@ -115,3 +115,185 @@ details[open] summary .accordion-chevron { transform: rotate(90deg); }
         text-align: left;
     }
 }
+
+body.details-modal-open {
+    overflow: hidden;
+}
+#request-details-releases {
+    overscroll-behavior: contain;
+}
+/* The panel takes focus on open; a ring around the whole modal is noise. */
+#request-details-modal > #request-details-panel:focus-visible {
+    outline: none;
+}
+#request-details-releases:has(.details-tabbar) {
+    padding-top: 0;
+}
+
+/* TV tab bar: one row, scrolls sideways, stays at the top of the list. */
+.details-tabbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-bottom: 1px solid rgba(55, 65, 81, 0.6);
+    background: var(--color-surface-900);
+}
+.details-tab {
+    flex: 1 0 auto;
+    min-height: 2.75rem;
+    padding: 0 0.375rem;
+    border-bottom: 2px solid transparent;
+    color: rgb(156 163 175);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    white-space: nowrap;
+}
+.details-tab[aria-selected="true"] {
+    border-bottom-color: var(--color-brand-500);
+    color: #fff;
+}
+.details-tab-count {
+    color: rgb(107 114 128);
+}
+
+@media (min-width: 640px) {
+    .details-tab {
+        flex: none;
+        padding: 0 0.75rem;
+    }
+}
+
+/* JS shows and hides these with `hidden`, which their display utilities outrank. */
+#request-details-modal :is(a, button).hidden {
+    display: none;
+}
+#request-details-modal input[type="checkbox"] {
+    color-scheme: dark;
+    accent-color: var(--color-brand-500);
+}
+
+.details-check {
+    display: inline-flex;
+    min-height: 2.75rem;
+    min-width: 2.75rem;
+    align-items: center;
+    justify-content: center;
+}
+.details-bulk-bar {
+    position: sticky;
+    bottom: -1rem;
+    z-index: 10;
+}
+@media (min-width: 1024px) {
+    .details-bulk-bar {
+        bottom: -1.25rem;
+    }
+}
+
+@media (max-width: 640px) {
+    #request-details-modal > #request-details-panel {
+        top: max(0.5rem, env(safe-area-inset-top));
+        right: max(0.5rem, env(safe-area-inset-right));
+        left: max(0.5rem, env(safe-area-inset-left));
+        bottom: auto;
+        height: calc(100dvh - max(0.5rem, env(safe-area-inset-top)) - max(0.5rem, env(safe-area-inset-bottom)));
+    }
+    #request-details-releases {
+        padding-left: 0.5rem;
+        padding-right: 0.5rem;
+    }
+}
+
+/* Touch layouts: 44px targets. */
+@media (max-width: 1023px), (pointer: coarse) {
+    #request-details-modal :is(button, summary, select, input:not([type="checkbox"]), #request-details-overseerr-link),
+    #search-progress-panel button {
+        min-height: 2.75rem;
+    }
+    #request-details-modal button,
+    #search-progress-panel button {
+        min-width: 2.75rem;
+    }
+}
+
+@media (max-width: 1023px) {
+    /* An empty box costs height the episode list needs. */
+    #request-details-poster-fallback {
+        display: none;
+    }
+    #request-details-modal [data-mobile-overview] {
+        max-height: 25dvh;
+        overflow-y: auto;
+    }
+    /* Progress is one slim row in its own strip at the bottom of the screen. */
+    #search-progress-panel:not(.hidden) {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        align-content: center;
+        align-items: center;
+        column-gap: 0.5rem;
+        left: 0.5rem;
+        right: 0.5rem;
+        bottom: env(safe-area-inset-bottom);
+        width: auto;
+        height: 3.75rem;
+        padding: 0.25rem 0.5rem 0.25rem 0.75rem;
+        border-radius: 0.75rem;
+        background: var(--color-surface-800);
+    }
+    #search-progress-header {
+        grid-area: 1 / 1;
+        margin: 0;
+    }
+    #search-progress-header button,
+    #search-progress-subtitle,
+    #search-progress-active-wrap {
+        display: none;
+    }
+    #search-progress-title,
+    #search-progress-status {
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        font-size: 0.75rem;
+        line-height: 1rem;
+    }
+    #search-progress-status {
+        grid-area: 2 / 1 / 3 / 3;
+    }
+    #search-progress-track {
+        grid-area: 3 / 1 / 4 / 3;
+        margin: 0.25rem 0 0;
+    }
+    #search-progress-track div {
+        height: 0.25rem;
+    }
+    #search-progress-queue {
+        grid-area: 1 / 2;
+        margin: 0;
+    }
+    #search-progress-cancel {
+        grid-area: 1 / 3 / 4 / 4;
+        margin: 0;
+    }
+    /* Make room for the strip so it covers no controls. */
+    body:has(#search-progress-panel:not(.hidden)) {
+        padding-bottom: calc(4rem + env(safe-area-inset-bottom));
+    }
+    body:has(#search-progress-panel:not(.hidden)) #request-details-modal > #request-details-panel {
+        bottom: calc(4rem + env(safe-area-inset-bottom));
+        height: auto;
+    }
+    body.details-modal-open #toast-container {
+        top: calc(0.75rem + env(safe-area-inset-top));
+        bottom: auto;
+        width: calc(100% - 2rem);
+    }
+}
+
+[data-season-pack-results]:empty {
+    display: none;
+}

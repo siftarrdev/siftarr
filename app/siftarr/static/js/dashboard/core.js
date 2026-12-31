@@ -188,6 +188,7 @@ export function closeRequestDetails() {
   window.activeDetailsRequestId = null;
   window.detailsLoadToken = (window.detailsLoadToken || 0) + 1;
   document.getElementById('request-details-modal').classList.add('hidden');
+  document.body.classList.remove('details-modal-open');
 }
 function isRangeSelectableCheckboxVisible(checkbox) {
   const item = checkbox.closest('tr, [data-request-id], [data-torrent-id]');

@@ -539,6 +539,7 @@ class TestEpisodeSyncService:
             MagicMock(scalar_one_or_none=MagicMock(return_value=request)),
             MagicMock(scalar_one_or_none=MagicMock(return_value=None)),
             MagicMock(scalar_one_or_none=MagicMock(return_value=None)),
+            MagicMock(),  # episodes checked for removal after an authoritative miss
         ]
         mock_db.flush = AsyncMock()
         mock_db.commit = AsyncMock()

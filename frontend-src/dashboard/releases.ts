@@ -4,6 +4,7 @@
 
 import { escapeHtml, postWithConfirm, promptEachWarning } from './core.js';
 import { dashboardState } from './core/state.js';
+import { getSearchState } from './search_sse.js';
 
 function renderAnnotation(value, toneClass = 'text-gray-400', dataAttr = '') {
   if (!value) return '';
@@ -150,7 +151,7 @@ function renderRejectionVerdict(release) {
   const fullReason = release.rejection_reason ? escapeHtml(release.rejection_reason) : '';
   const titleAttr = fullReason ? ' title="' + fullReason + '"' : '';
   return (
-    '<span class="font-semibold text-red-400 whitespace-nowrap"' +
+    '<span class="font-semibold text-red-400"' +
     titleAttr +
     ' data-release-rejection="true">' +
     escapeHtml(summary) +
@@ -241,20 +242,20 @@ export function renderReleaseCard(release, requestId, options = {}) {
     ? '<span class="inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium bg-cyan-900/60 text-cyan-300 ring-1 ring-inset ring-cyan-700/40">Staged</span>'
     : '';
   const titleText = escapeHtml(release.title);
-  // Long release titles get two wrapped lines at <lg (with a modest type
-  // down-step) instead of a single truncated line, and truncate on desktop
-  // where the row is wide enough.
-  const RELEASE_TITLE_CLASS =
-    'text-[13px] leading-snug text-white font-medium overflow-wrap-anywhere line-clamp-2 lg:line-clamp-none lg:truncate';
+  // Long release titles wrap in full at <lg, where the end of the name (quality,
+  // group) matters, and truncate on desktop with the full name on hover.
+  const RELEASE_TITLE_CLASS = 'text-[13px] leading-snug text-white font-medium overflow-wrap-anywhere lg:truncate';
   const titleHtml = stagedBadge
-    ? '<div class="flex items-center gap-2 flex-wrap"><span class="' +
+    ? '<div class="flex items-center gap-2 flex-wrap mb-0.5"><span class="min-w-0 ' +
       RELEASE_TITLE_CLASS +
+      '" title="' +
+      titleText +
       '">' +
       titleText +
       '</span>' +
       stagedBadge +
       '</div>'
-    : '<div class="' + RELEASE_TITLE_CLASS + '">' + titleText + '</div>';
+    : '<div class="' + RELEASE_TITLE_CLASS + '" title="' + titleText + '">' + titleText + '</div>';
 
   // Rejected releases keep their full meta line — the annotation tones already
   // turn the offending value red (see `releaseAnnotationTone`), so the line
@@ -343,16 +344,19 @@ export function renderReleaseCard(release, requestId, options = {}) {
     actionHtml =
       '<div class="ml-auto flex items-center gap-1.5 shrink-0">' +
       renderIconAction('stage', 'Already staged for review', '', true) +
-      renderIconAction(
-        'approve',
-        'Approve and download now',
-        ' onclick="inlineStagedAction(\'/staged/' + stagedId + '/approve\', this)"',
-      ) +
-      renderIconAction(
-        'reject',
-        'Reject staged release',
-        ' onclick="inlineStagedAction(\'/staged/' + stagedId + '/discard\', this)"',
-      ) +
+      // An approved torrent is downloading: it can no longer be approved or rejected.
+      (activeStagedTorrent.status === 'approved'
+        ? ''
+        : renderIconAction(
+            'approve',
+            'Approve and download now',
+            ' onclick="inlineStagedAction(\'/staged/' + stagedId + '/approve\', this)"',
+          ) +
+          renderIconAction(
+            'reject',
+            'Reject staged release',
+            ' onclick="inlineStagedAction(\'/staged/' + stagedId + '/discard\', this)"',
+          )) +
       '</div>';
   } else {
     const stageLabel = !window.siftarrStagingModeEnabled
@@ -403,7 +407,7 @@ export function renderReleaseCard(release, requestId, options = {}) {
       '<div class="' +
       outerClass +
       (rejected ? ' opacity-60' : '') +
-      ' px-3 py-2 flex flex-wrap items-start gap-3 lg:flex-nowrap lg:items-center lg:gap-3.5">' +
+      ' px-2.5 py-2 flex flex-wrap items-start gap-2 lg:px-3 lg:gap-3 lg:flex-nowrap lg:items-center lg:gap-3.5">' +
       scoreGutter +
       bodyHtml +
       actionHtml +
@@ -569,13 +573,8 @@ const SEASON_PACK_EMPTY_MESSAGE =
   '<div class="text-gray-500 text-sm py-2">No cached season-pack results yet. Search to fetch fresh results from your indexers.</div>';
 
 function renderSeasonPackRows(releases, requestId, season) {
-  return releases.length
-    ? releases
-        .map(function (r) {
-          return renderPackRow(r, requestId, season);
-        })
-        .join('')
-    : SEASON_PACK_EMPTY_MESSAGE;
+  if (releases.length) return releases.map((r) => renderPackRow(r, requestId, season)).join('');
+  return isSeasonPackEligible(season) ? SEASON_PACK_EMPTY_MESSAGE : '';
 }
 
 // Active staged torrents whose scope covers a whole season (or the series).
@@ -653,7 +652,7 @@ function renderStagedPackRow(staged) {
     '<div class="rounded-xl bg-surface-950 px-3 py-2 flex flex-wrap items-start gap-3 lg:flex-nowrap lg:items-center lg:gap-3.5" data-staged-pack-row="true">' +
     '<div class="min-w-0 flex-1 basis-[70%] lg:basis-auto">' +
     '<div class="flex items-center gap-2 flex-wrap">' +
-    '<span class="text-[13px] leading-snug text-white font-medium overflow-wrap-anywhere line-clamp-2 lg:line-clamp-none lg:truncate">' +
+    '<span class="min-w-0 text-[13px] leading-snug text-white font-medium overflow-wrap-anywhere lg:truncate">' +
     escapeHtml(staged.title || 'Staged pack') +
     '</span>' +
     '<span class="inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium bg-cyan-900/60 text-cyan-300 ring-1 ring-inset ring-cyan-700/40">Staged</span>' +
@@ -708,11 +707,14 @@ function renderSeasonPacksDrawer(requestId, season, seasonPacks, stagedPacks) {
     '">' +
     escapeHtml(countParts.join(' · ')) +
     '</span>' +
-    '<div class="ml-auto flex items-center gap-2 shrink-0">' +
+    '<div class="ml-auto flex min-w-0 items-center gap-2">' +
     renderSeasonPackSearchButton(requestId, season) +
     '</div>' +
     '</summary>' +
-    '<div class="px-3 pb-3 pt-0.5 space-y-1.5" data-season-pack-results="' +
+    '<div class="px-2">' +
+    renderSearchStateLine('season:' + requestId + ':' + seasonNumber) +
+    '</div>' +
+    '<div class="px-1 pb-2 pt-0.5 space-y-1.5 lg:px-3 lg:pb-3" data-season-pack-results="' +
     requestId +
     '-' +
     seasonNumber +
@@ -720,7 +722,9 @@ function renderSeasonPacksDrawer(requestId, season, seasonPacks, stagedPacks) {
     renderStagedPackRows(orphanStaged) +
     // With a staged pack shown, the "nothing cached" prompt would be
     // actively confusing, so it is suppressed.
-    (seasonPacks.length || !orphanStaged.length ? renderSeasonPackRows(seasonPacks, requestId, season) : '') +
+    (seasonPacks.length || (!orphanStaged.length && !searchFailed('season:' + requestId + ':' + seasonNumber))
+      ? renderSeasonPackRows(seasonPacks, requestId, season)
+      : '') +
     '</div>' +
     '</details>'
   );
@@ -752,13 +756,18 @@ function renderSeasonPackGroup(requestId, season, seasonPacks, stagedPacks) {
     renderSeasonPackSearchButton(requestId, season) +
     '</div>' +
     '</div>' +
-    '<div class="p-2.5 space-y-1.5" data-season-pack-results="' +
+    '<div class="px-2.5">' +
+    renderSearchStateLine('season:' + requestId + ':' + seasonNumber) +
+    '</div>' +
+    '<div class="p-1.5 space-y-1.5 lg:p-2.5" data-season-pack-results="' +
     requestId +
     '-' +
     seasonNumber +
     '">' +
     renderStagedPackRows(orphanStaged) +
-    (seasonPacks.length || !orphanStaged.length ? renderSeasonPackRows(seasonPacks, requestId, season) : '') +
+    (seasonPacks.length || (!orphanStaged.length && !searchFailed('season:' + requestId + ':' + seasonNumber))
+      ? renderSeasonPackRows(seasonPacks, requestId, season)
+      : '') +
     '</div>' +
     '</div>'
   );
@@ -797,7 +806,7 @@ function renderMultiSeasonPackGroup(requestId, multiSeasonReleases, stagedPacks)
           return renderPackRow(r, requestId, null);
         })
         .join('')
-    : orphanStaged.length
+    : orphanStaged.length || searchFailed('multi:' + requestId)
       ? ''
       : '<div class="text-gray-500 text-sm py-2">No cached multi-season pack results yet. Search to fetch fresh results from your indexers.</div>';
   return (
@@ -817,7 +826,10 @@ function renderMultiSeasonPackGroup(requestId, multiSeasonReleases, stagedPacks)
     '">Search multi-season</button>' +
     '</div>' +
     '</div>' +
-    '<div class="p-2.5 space-y-2" data-multi-season-pack-results="' +
+    '<div class="px-2.5">' +
+    renderSearchStateLine('multi:' + requestId) +
+    '</div>' +
+    '<div class="p-1.5 space-y-2 lg:p-2.5" data-multi-season-pack-results="' +
     requestId +
     '">' +
     renderStagedPackRows(orphanStaged) +
@@ -888,32 +900,501 @@ function episodeStatusBadge(status) {
   return colors[status] || 'badge-gray';
 }
 
-// Render a single TV scope chip for the "Show: All results · Season packs ·
-// Complete series" filter bar. The active chip uses the brand fill; inactive
-// chips use a quiet bordered pill. Clicking switches `detailsControlState.scope`
-// (client-only) via `setDetailsScope`, which re-renders the TV branch without a
-// backend reload.
-function renderScopeChip(requestId, value, label, count, activeScope) {
-  const isActive = (activeScope || 'all') === value;
-  const classes = isActive
-    ? 'inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium bg-brand-600 text-white'
-    : 'inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium border border-gray-600/80 text-gray-400 hover:text-white hover:border-brand-500 transition-colors';
-  const countClass = isActive ? 'text-white/70' : 'text-gray-600';
+const EPISODE_STATUS = {
+  downloading: ['Downloading', 'badge-blue'],
+  staged: ['Staged', 'badge-cyan'],
+  searching: ['Searching', 'badge-blue'],
+  queued: ['Queued', 'badge-purple'],
+  pending: ['Pending', 'badge-yellow'],
+  failed: ['Failed', 'badge-red'],
+  denied: ['Denied', 'badge-red'],
+  unreleased: ['Unreleased', 'badge-gray'],
+  available: ['Available', 'badge-green'],
+};
+
+function episodeSearchKey(requestId, seasonNumber, episodeNumber) {
+  return 'episode:' + requestId + ':' + seasonNumber + ':' + episodeNumber;
+}
+
+// One status per episode: a live search wins over the stored status, except for
+// episodes that are already available.
+export function episodeDisplayStatus(episode, searchState = null) {
+  if (isEpisodeComplete(episode)) return 'available';
+  if (searchState?.state === 'running') return 'searching';
+  if (searchState?.state === 'queued') return 'queued';
+  const status = episode.status;
+  if (['staged', 'downloading', 'unreleased', 'denied', 'failed', 'searching'].includes(status)) return status;
+  if (searchState?.state === 'failed') return 'failed';
+  if (episode.last_search?.status === 'running') return 'searching';
+  if (episode.last_search?.status === 'failed') return 'failed';
+  return 'pending';
+}
+
+function parseUtc(value) {
+  const text = String(value || '');
+  return new Date(/(z|[+-]\d\d:?\d\d)$/i.test(text) ? text : text + 'Z');
+}
+
+function shortAge(value) {
+  const then = parseUtc(value).getTime();
+  if (!value || Number.isNaN(then)) return '';
+  const minutes = Math.max(Math.floor((Date.now() - then) / 60000), 0);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return minutes + ' min ago';
+  if (minutes < 1440) return Math.floor(minutes / 60) + ' h ago';
+  return Math.floor(minutes / 1440) + ' d ago';
+}
+
+export function formatLastSearchNote(lastSearch) {
+  if (!lastSearch) return '';
+  const age = shortAge(lastSearch.searched_at);
+  const when = age ? ' ' + age : '';
+  if (lastSearch.status === 'running') return 'Search started' + when;
+  if (lastSearch.status === 'failed') return 'Search failed' + when;
+  const count = Number(lastSearch.results_count || 0);
+  if (!count) return 'Searched' + when + ', no results';
+  const nonePassed = lastSearch.passed_count === 0 ? ', none passed' : '';
+  return 'Searched' + when + ', ' + count + ' result' + (count === 1 ? '' : 's') + nonePassed;
+}
+
+function seasonCountsText(requestId, season, { separator = ', ', omit = [] } = {}) {
+  const counts = {};
+  (season.episodes || []).forEach(function (ep) {
+    const key = episodeDisplayStatus(
+      ep,
+      getSearchState(episodeSearchKey(requestId, season.season_number, ep.episode_number)),
+    );
+    counts[key] = (counts[key] || 0) + 1;
+  });
+  return Object.keys(EPISODE_STATUS)
+    .filter((key) => counts[key] && !omit.includes(key))
+    .map((key) => counts[key] + ' ' + EPISODE_STATUS[key][0].toLowerCase())
+    .join(separator);
+}
+
+// Header summary: the episodes that still need something, across all seasons.
+export function showCountsText(data) {
+  return (data.tv_info?.seasons || []).length
+    ? seasonCountsText(
+        data.request.id,
+        { episodes: data.tv_info.seasons.flatMap((season) => season.episodes || []) },
+        { separator: ' · ', omit: ['available', 'unreleased'] },
+      )
+    : '';
+}
+
+// Empty-result placeholders are hidden under a failed search.
+function searchFailed(key) {
+  return getSearchState(key)?.state === 'failed';
+}
+
+function renderSearchStateContent(key) {
+  const search = getSearchState(key);
+  if (!search) return '';
+  if (search.state === 'running') return renderSearchLoadingState('Searching...');
+  if (search.state === 'queued') {
+    return '<div class="py-2 text-sm text-purple-300" role="status">Queued. Starts after the current search.</div>';
+  }
+  if (search.state === 'partial') {
+    return (
+      '<div class="py-2 text-sm text-amber-300" role="alert">Search incomplete: ' +
+      escapeHtml(search.message) +
+      '</div>'
+    );
+  }
+  return '<div class="py-2 text-sm text-red-400" role="alert">Search failed: ' + escapeHtml(search.message) + '</div>';
+}
+
+function renderSearchStateLine(key) {
+  return '<div data-search-state="' + escapeHtml(key) + '">' + renderSearchStateContent(key) + '</div>';
+}
+
+// Repaint search indicators in place, without re-rendering the accordion.
+export function syncSearchIndicators() {
+  const root = document.getElementById('request-details-releases');
+  const data = window.currentDetailsData;
+  if (root) {
+    root.querySelectorAll('[data-search-state]').forEach(function (line) {
+      line.innerHTML = renderSearchStateContent(line.dataset.searchState);
+    });
+  }
+  if (root && data?.tv_info) {
+    const requestId = data.request.id;
+    (data.tv_info.seasons || []).forEach(function (season) {
+      (season.episodes || []).forEach(function (ep) {
+        const id = requestId + '-' + season.season_number + '-' + ep.episode_number;
+        const badge = root.querySelector('[data-episode-status="' + id + '"]');
+        if (!badge) return;
+        const search = getSearchState(episodeSearchKey(requestId, season.season_number, ep.episode_number));
+        const key = episodeDisplayStatus(ep, search);
+        badge.className = 'badge ' + EPISODE_STATUS[key][1];
+        badge.textContent =
+          EPISODE_STATUS[key][0] + (badge.dataset.suffix && key === 'staged' ? badge.dataset.suffix : '');
+      });
+      const counts = root.querySelector('[data-season-counts="' + requestId + '-' + season.season_number + '"]');
+      if (counts) counts.textContent = seasonCountsText(requestId, season);
+    });
+  }
+  window.syncSearchButtons?.();
+}
+
+// ── Staged tab ──
+const stagedSelections = new Map(); // requestId -> Set of selected torrent ids
+const busyStagedIds = new Set();
+const busyBulkRequests = new Set();
+
+function stagedSelection(requestId) {
+  if (!stagedSelections.has(requestId)) stagedSelections.set(requestId, new Set());
+  return stagedSelections.get(requestId);
+}
+
+function scopeSortKey(torrent) {
+  const scope = torrent.target_scope || {};
+  const season = scope.season_number ?? scope.season_numbers?.[0] ?? Number.MAX_SAFE_INTEGER;
+  return [Number(season), Number(scope.episode_number ?? 0)];
+}
+
+function compareStaged(a, b) {
+  const left = scopeSortKey(a);
+  const right = scopeSortKey(b);
+  return left[0] - right[0] || left[1] - right[1];
+}
+
+function coverageLabel(torrent) {
+  const scope = torrent.target_scope || {};
+  const pad = (value) => String(value).padStart(2, '0');
+  if (scope.type === 'single_episode') return 'S' + pad(scope.season_number) + 'E' + pad(scope.episode_number);
+  if (scope.type === 'complete_series') return 'Complete series';
+  const seasons = scope.season_numbers || (scope.season_number != null ? [scope.season_number] : []);
+  if (!seasons.length) return 'Unknown coverage';
+  return (seasons.length > 1 ? 'Seasons ' : 'Season ') + seasons.join(', ') + ' pack';
+}
+
+function formatBytes(bytes) {
+  const value = Number(bytes);
+  if (bytes == null || !Number.isFinite(value)) return '';
+  if (value >= 1024 ** 3) return (value / 1024 ** 3).toFixed(1) + ' GB';
+  return Math.round(value / 1024 ** 2) + ' MB';
+}
+
+function renderStagedItem(torrent, requestId, readOnly) {
+  const id = Number(torrent.id);
+  const meta = [
+    formatBytes(torrent.size),
+    torrent.score != null ? 'Score ' + torrent.score : '',
+    torrent.seeders != null ? torrent.seeders + ' seeders' : '',
+    torrent.indexer || '',
+    torrent.created_at ? 'Staged ' + shortAge(torrent.created_at) : '',
+  ]
+    .filter(Boolean)
+    .map(escapeHtml)
+    .join(' · ');
+  const busy = busyStagedIds.has(id) || busyBulkRequests.has(requestId) ? ' disabled' : '';
+  const actionClass =
+    'tap inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold disabled:opacity-50 ';
+  const action = (kind, label, path) =>
+    '<button type="button" class="' +
+    actionClass +
+    RELEASE_ACTION_CLASSES[kind] +
+    '" onclick="inlineStagedAction(\'/staged/' +
+    id +
+    '/' +
+    path +
+    '\', this)"' +
+    busy +
+    '>' +
+    RELEASE_ACTION_ICONS[kind] +
+    label +
+    '</button>';
+  const checkbox = readOnly
+    ? ''
+    : '<label class="details-check shrink-0"><input type="checkbox" class="details-staged-checkbox h-5 w-5" value="' +
+      id +
+      '" aria-label="Select ' +
+      escapeHtml(coverageLabel(torrent) + ' ' + (torrent.title || '')) +
+      '" onchange="toggleDetailsStagedSelection(' +
+      requestId +
+      ', this)"' +
+      (stagedSelection(requestId).has(id) ? ' checked' : '') +
+      '></label>';
   return (
-    '<button type="button" onclick="setDetailsScope(' +
+    '<li class="flex items-start gap-1.5 rounded-xl bg-surface-950 p-2.5" data-staged-item="' +
+    id +
+    '">' +
+    checkbox +
+    '<div class="min-w-0 flex-1 space-y-1">' +
+    '<div class="text-xs font-mono font-semibold text-cyan-300">' +
+    escapeHtml(coverageLabel(torrent)) +
+    '</div>' +
+    '<div class="text-[13px] leading-snug text-white overflow-wrap-anywhere">' +
+    escapeHtml(torrent.title || 'Unknown release') +
+    '</div>' +
+    '<div class="text-[11px] text-gray-400 overflow-wrap-anywhere">' +
+    meta +
+    '</div>' +
+    (readOnly
+      ? ''
+      : '<div class="flex flex-wrap gap-2 pt-1">' +
+        action('approve', 'Approve', 'approve') +
+        action('reject', 'Reject', 'discard') +
+        '</div>') +
+    '</div>' +
+    '</li>'
+  );
+}
+
+function renderStagedPanel(requestId, staged, approved) {
+  const selection = stagedSelection(requestId);
+  const ids = new Set(staged.map((torrent) => Number(torrent.id)));
+  selection.forEach((id) => {
+    if (!ids.has(id)) selection.delete(id);
+  });
+  const busy = busyBulkRequests.has(requestId);
+  const disabled = busy || !selection.size ? ' disabled' : '';
+  const bulkButton = (action, label, tone) =>
+    '<button type="button" class="' +
+    tone +
+    ' btn-sm" data-details-bulk="' +
+    action +
+    '" onclick="bulkDetailsStagedAction(' +
     requestId +
     ", '" +
+    action +
+    '\')"' +
+    disabled +
+    '>' +
+    label +
+    '</button>';
+  const list = staged.length
+    ? '<ul class="space-y-2">' +
+      staged.map((torrent) => renderStagedItem(torrent, requestId, false)).join('') +
+      '</ul>' +
+      '<div class="details-bulk-bar flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-gray-700/60 bg-surface-900 py-2">' +
+      '<label class="details-check gap-2 text-xs text-gray-300"><input type="checkbox" class="h-5 w-5" data-details-select-all onchange="toggleDetailsStagedAll(' +
+      requestId +
+      ', this)"' +
+      (selection.size === staged.length ? ' checked' : '') +
+      '>All</label>' +
+      '<span class="text-xs text-gray-400" data-details-selected-count aria-live="polite">' +
+      selection.size +
+      ' selected</span>' +
+      '<div class="ml-auto flex gap-2 sm:ml-2">' +
+      bulkButton('approve', 'Approve<span class="sr-only sm:not-sr-only"> selected</span>', 'btn-success') +
+      bulkButton('discard', 'Reject<span class="sr-only sm:not-sr-only"> selected</span>', 'btn-danger') +
+      '</div></div>'
+    : '<div class="text-gray-500 text-sm py-2">Nothing is staged. Stage a release from Episodes or Season packs to review it here.</div>';
+  const downloading = approved.length
+    ? '<h3 class="form-label pt-2">Downloading</h3><ul class="space-y-2" data-staged-downloading>' +
+      approved.map((torrent) => renderStagedItem(torrent, requestId, true)).join('') +
+      '</ul>'
+    : '';
+  return downloading ? list + downloading : list;
+}
+
+function syncStagedControls(requestId) {
+  const panel = document.getElementById('scope-staged-' + requestId);
+  if (!panel) return;
+  const selection = stagedSelection(requestId);
+  const boxes = Array.from(panel.querySelectorAll('.details-staged-checkbox'));
+  const busy = busyBulkRequests.has(requestId);
+  boxes.forEach((box) => {
+    box.checked = selection.has(Number(box.value));
+  });
+  const all = panel.querySelector('[data-details-select-all]');
+  if (all) {
+    all.checked = boxes.length > 0 && selection.size === boxes.length;
+    all.indeterminate = selection.size > 0 && selection.size < boxes.length;
+  }
+  const count = panel.querySelector('[data-details-selected-count]');
+  if (count) count.textContent = selection.size + ' selected';
+  panel.querySelectorAll('[data-details-bulk]').forEach((button) => {
+    button.disabled = busy || !selection.size;
+  });
+  panel.querySelectorAll('[data-staged-item] button').forEach((button) => {
+    button.disabled = busy || busyStagedIds.has(Number(button.closest('[data-staged-item]').dataset.stagedItem));
+  });
+}
+
+export function toggleDetailsStagedSelection(requestId, checkbox) {
+  const selection = stagedSelection(requestId);
+  if (checkbox.checked) selection.add(Number(checkbox.value));
+  else selection.delete(Number(checkbox.value));
+  syncStagedControls(requestId);
+}
+
+export function toggleDetailsStagedAll(requestId, toggle) {
+  const selection = stagedSelection(requestId);
+  selection.clear();
+  if (toggle.checked) {
+    document
+      .querySelectorAll('#scope-staged-' + requestId + ' .details-staged-checkbox')
+      .forEach((box) => selection.add(Number(box.value)));
+  }
+  syncStagedControls(requestId);
+}
+
+// Release names are too long for dialogs and toasts; name what they cover.
+function stagedItemName(id, fallback) {
+  const torrent = (window.currentDetailsData?.active_staged_torrents || []).find((t) => Number(t.id) === Number(id));
+  const label = torrent ? coverageLabel(torrent) : '';
+  return label && label !== 'Unknown coverage' ? label : fallback || '#' + id;
+}
+
+export async function bulkDetailsStagedAction(requestId, action) {
+  if (busyBulkRequests.has(requestId)) return;
+  const selection = stagedSelection(requestId);
+  const ids = Array.from(selection).filter((id) => !busyStagedIds.has(id));
+  if (!ids.length) {
+    window.showToast('Select one or more staged releases first.');
+    return;
+  }
+  busyBulkRequests.add(requestId);
+  syncStagedControls(requestId);
+  try {
+    const formData = new FormData();
+    formData.append('action', action);
+    ids.forEach((id) => formData.append('torrent_ids', String(id)));
+    const { response, cancelled } = await postWithConfirm('/staged/bulk', formData, (warnings) => {
+      const byCode = new Map();
+      warnings.forEach((warning) => {
+        if (!byCode.has(warning.code)) byCode.set(warning.code, []);
+        byCode.get(warning.code).push(`${stagedItemName(warning.torrent_id, warning.title)}: ${warning.message}`);
+      });
+      return Array.from(byCode, ([code, messages]) => ({
+        text: `${messages.join('\n')}\n\nApprove these anyway?`,
+        code,
+      }));
+    });
+    if (cancelled) return;
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => null);
+      throw new Error(errorData?.detail || errorData?.message || `Server error: ${response.status}`);
+    }
+    const data = await response.json().catch(() => ({}));
+    const failed = data.failed || [];
+    const failedIds = new Set(failed.map((item) => Number(item.id)));
+    ids.forEach((id) => {
+      if (!failedIds.has(id)) selection.delete(id);
+    });
+    const verb = action === 'approve' ? 'Approved' : 'Rejected';
+    window.showToast(
+      failed.length
+        ? `${verb} ${data.processed ?? 0}. Failed ${failed.length}: ` +
+            failed
+              .map((item) => stagedItemName(item.id, item.title) + (item.error ? ` (${item.error})` : ''))
+              .join(', ')
+        : data.message || `${verb} ${data.processed ?? ids.length} staged releases`,
+    );
+    await refreshAfterStagedAction(requestId, data);
+  } catch (err) {
+    window.showToast('Error: ' + err.message);
+  } finally {
+    busyBulkRequests.delete(requestId);
+    syncStagedControls(requestId);
+  }
+}
+
+// Refresh the page behind the modal, then the modal if it still shows this show.
+async function refreshAfterStagedAction(requestId, data) {
+  const pageRefresh = async () => {
+    await window.refreshStagedTabData?.();
+    if ((data.refresh || []).includes('downloading')) await window.refreshDownloadingTabData?.();
+  };
+  await Promise.all([pageRefresh(), window.reloadOpenDetailsIfActive?.(requestId)]);
+}
+
+// ── Modal tabs ──
+// [value, label, short label for phones so all four tabs fit one row]
+const DETAILS_TABS = [
+  ['all', 'Episodes'],
+  ['season_packs', 'Season packs', 'Packs'],
+  ['complete_series', 'Complete series', 'Series'],
+  ['staged', 'Staged'],
+];
+
+function detailsPanelId(requestId, value) {
+  return 'scope-' + value.replaceAll('_', '-') + '-' + requestId;
+}
+
+function renderPanelAttrs(requestId, value, activeScope) {
+  return (
+    ' id="' +
+    detailsPanelId(requestId, value) +
+    '" role="tabpanel" aria-labelledby="details-tab-' +
     value +
-    '\')" class="' +
-    classes +
-    '">' +
-    escapeHtml(label) +
-    ' <span class="' +
-    countClass +
-    '">' +
-    count +
-    '</span></button>'
+    '-' +
+    requestId +
+    '"' +
+    (activeScope === value ? '' : ' hidden')
   );
+}
+
+function renderTabBar(requestId, counts, activeScope) {
+  return (
+    '<div class="details-tabbar" role="tablist" aria-label="Show results">' +
+    DETAILS_TABS.map(function ([value, label, shortLabel]) {
+      const active = activeScope === value;
+      return (
+        '<button type="button" role="tab" class="details-tab" id="details-tab-' +
+        value +
+        '-' +
+        requestId +
+        '" data-details-tab="' +
+        value +
+        '" aria-selected="' +
+        active +
+        '" aria-controls="' +
+        detailsPanelId(requestId, value) +
+        '" tabindex="' +
+        (active ? 0 : -1) +
+        '" onclick="setDetailsScope(' +
+        requestId +
+        ", '" +
+        value +
+        '\')" onkeydown="handleDetailsTabKey(event, ' +
+        requestId +
+        ')">' +
+        (shortLabel
+          ? '<span class="sm:hidden">' + shortLabel + '</span><span class="hidden sm:inline">' + label + '</span>'
+          : label) +
+        ' <span class="details-tab-count">' +
+        counts[value] +
+        '</span></button>'
+      );
+    }).join('') +
+    '</div>'
+  );
+}
+
+export function showDetailsTab(requestId, scope) {
+  DETAILS_TABS.forEach(function ([value]) {
+    const active = value === scope;
+    const tab = document.getElementById('details-tab-' + value + '-' + requestId);
+    const panel = document.getElementById(detailsPanelId(requestId, value));
+    if (tab) {
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      if (active) tab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+    if (panel) panel.hidden = !active;
+  });
+}
+
+export function handleDetailsTabKey(event, requestId) {
+  const values = DETAILS_TABS.map(([value]) => value);
+  const index = values.indexOf(event.currentTarget.dataset.detailsTab);
+  const next = {
+    ArrowLeft: (index - 1 + values.length) % values.length,
+    ArrowRight: (index + 1) % values.length,
+    Home: 0,
+    End: values.length - 1,
+  }[event.key];
+  if (next === undefined) return;
+  // The document handler uses the arrow keys to change title.
+  event.preventDefault();
+  event.stopPropagation();
+  window.setDetailsScope(requestId, values[next]);
+  document.getElementById('details-tab-' + values[next] + '-' + requestId)?.focus();
 }
 
 export function renderSeasonAccordion(data) {
@@ -981,24 +1462,32 @@ export function renderSeasonAccordion(data) {
   const aggregateTotal = Number(aggregateCounts.total || 0);
   const aggregateText = aggregateAvailable + ' of ' + aggregateTotal + ' available';
 
-  // Total episode count across seasons drives the "All results" chip count.
   const totalEpisodeCount = tvInfo.seasons.reduce(function (sum, season) {
     return sum + (season.episodes || []).length;
   }, 0);
 
-  const scopeChipBar =
-    '<div class="shrink-0 flex items-center gap-2.5 flex-wrap pb-4 mb-1 border-b border-gray-700/40">' +
-    '<span class="text-xs text-gray-500">Show:</span>' +
-    renderScopeChip(requestId, 'all', 'All results', totalEpisodeCount, scope) +
-    renderScopeChip(requestId, 'season_packs', 'Season packs', totalPackCount, scope) +
-    renderScopeChip(requestId, 'complete_series', 'Complete series', completeSeriesReleases.length, scope) +
-    '<span class="basis-full text-xs text-gray-500 lg:basis-auto lg:ml-auto">' +
-    escapeHtml(aggregateText) +
-    '</span>' +
-    '</div>';
+  const activeTorrents = data.active_staged_torrents || [];
+  const stagedItems = activeTorrents.filter((torrent) => torrent.status === 'staged').sort(compareStaged);
+  const approvedItems = activeTorrents.filter((torrent) => torrent.status === 'approved').sort(compareStaged);
+
+  const tabBar = renderTabBar(
+    requestId,
+    {
+      all: totalEpisodeCount,
+      season_packs: totalPackCount,
+      complete_series: completeSeriesReleases.length,
+      staged: stagedItems.length,
+    },
+    scope,
+  );
 
   // ── Section: All results (2-level Season → Episode accordion) ──
-  const panelToggle = '<div class="flex justify-end">' + renderTvAccordionToggle('panel', requestId) + '</div>';
+  const panelToggle =
+    '<div class="flex items-center justify-between gap-2"><span class="text-xs text-gray-500">' +
+    escapeHtml(aggregateText) +
+    '</span>' +
+    renderTvAccordionToggle('panel', requestId) +
+    '</div>';
 
   const seasonAccordion = tvInfo.seasons
     .map(function (season) {
@@ -1019,12 +1508,6 @@ export function renderSeasonAccordion(data) {
         return ep.status === 'staged';
       });
       const seasonStagedPacks = stagedPacksForSeason(data.active_staged_torrents, season.season_number);
-
-      const summaryBits = [season.available_count + '/' + season.total_count + ' available'];
-      if (season.staged_count) summaryBits.push(season.staged_count + ' staged');
-      if (season.pending_count) summaryBits.push(season.pending_count + ' pending');
-      if (season.unreleased_count) summaryBits.push(season.unreleased_count + ' unreleased');
-      const availableText = summaryBits.join(' \u00B7 ');
 
       // Secondary season actions sit on their own quiet second line (indented
       // to clear the chevron) so the headline row only carries the season
@@ -1048,7 +1531,10 @@ export function renderSeasonAccordion(data) {
       const episodeHtml = (season.episodes || [])
         .map(function (ep) {
           const epKey = seasonKey + '-' + ep.episode_number;
-          const badgeClass = episodeStatusBadge(ep.status);
+          const searchKey = episodeSearchKey(requestId, season.season_number, ep.episode_number);
+          const searchState = getSearchState(searchKey);
+          const statusKey = episodeDisplayStatus(ep, searchState);
+          const searchNote = formatLastSearchNote(ep.last_search);
           const episodeReleases = (tvInfo.releases_by_episode && tvInfo.releases_by_episode[epKey]) || [];
           const episodeDetailsId =
             'episode-details-' + requestId + '-' + season.season_number + '-' + ep.episode_number;
@@ -1059,13 +1545,16 @@ export function renderSeasonAccordion(data) {
           // expandable, and captureDetailsAccordionState/restoreDetailsAccordionState
           // keeps a manual expansion across re-renders.
           const isOpen = !isComplete && (episodeReleases.length > 0 || isStaged);
+          const noCachedHtml = searchFailed(searchKey)
+            ? ''
+            : '<div class="text-gray-500 text-sm py-2">No cached episode results yet. Search for new checks missing aired episodes; Full search refreshes all aired episode results.</div>';
           const cachedEpisodeRowsHtml = episodeReleases.length
             ? episodeReleases
                 .map(function (r) {
                   return renderReleaseCard(r, requestId, { bucket: true });
                 })
                 .join('')
-            : '<div class="text-gray-500 text-sm py-2">No cached episode results yet. Search for new checks missing aired episodes; Full search refreshes all aired episode results.</div>';
+            : noCachedHtml;
           const stagedTorrent = isStaged
             ? stagedTorrentForEpisode(data.active_staged_torrents, season.season_number, ep.episode_number)
             : null;
@@ -1075,9 +1564,8 @@ export function renderSeasonAccordion(data) {
           // nothing on screen explaining what it would replace.
           const coveringPack =
             stagedTorrent && (stagedTorrent.target_scope || {}).type !== 'single_episode' ? stagedTorrent : null;
-          const statusLabel = coveringPack
-            ? 'staged via ' + stagedScopeTypeLabel(coveringPack)
-            : ep.status || 'unknown';
+          const statusSuffix = coveringPack ? ' via ' + stagedScopeTypeLabel(coveringPack) : '';
+          const statusLabel = EPISODE_STATUS[statusKey][0] + (statusKey === 'staged' ? statusSuffix : '');
           const episodeBucketHtml = cachedEpisodeRowsHtml;
           const showInlineActions = !isComplete;
 
@@ -1092,25 +1580,36 @@ export function renderSeasonAccordion(data) {
             '" ontoggle="window.updateTvAccordionControls && window.updateTvAccordionControls()"' +
             (isOpen ? ' open' : '') +
             '>' +
-            '<summary class="flex flex-wrap items-center gap-3.5 lg:flex-nowrap cursor-pointer px-3 py-3 hover:bg-surface-850/60 transition-colors">' +
+            '<summary class="flex flex-wrap items-center gap-x-2 gap-y-1 cursor-pointer px-2 py-2 lg:px-3 hover:bg-surface-850/60 transition-colors">' +
             '<svg class="accordion-chevron w-3.5 h-3.5 text-gray-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>' +
             '<span class="text-xs font-mono text-gray-500 shrink-0">S' +
             String(season.season_number).padStart(2, '0') +
             'E' +
             String(ep.episode_number).padStart(2, '0') +
             '</span>' +
-            '<span class="min-w-0 flex-1 basis-[55%] text-[13px] lg:text-sm text-white truncate lg:basis-auto">' +
+            '<span class="min-w-0 flex-1 basis-[55%] text-[13px] lg:text-sm text-white overflow-wrap-anywhere lg:basis-0">' +
             escapeHtml(ep.title || 'Untitled') +
             '</span>' +
-            (ep.air_date
-              ? '<span class="text-xs text-gray-500 shrink-0">Airs: ' + escapeHtml(ep.air_date) + '</span>'
-              : '') +
-            '<div class="ml-auto flex flex-wrap items-center justify-end gap-3.5 shrink-0">' +
+            '<div class="flex min-w-0 flex-1 basis-[45%] flex-wrap items-center gap-x-2 gap-y-1 pl-5 lg:flex-none lg:basis-auto lg:pl-0">' +
             '<span class="badge ' +
-            badgeClass +
+            EPISODE_STATUS[statusKey][1] +
+            '" data-episode-status="' +
+            requestId +
+            '-' +
+            season.season_number +
+            '-' +
+            ep.episode_number +
+            '" data-suffix="' +
+            escapeHtml(statusSuffix) +
             '">' +
             escapeHtml(statusLabel) +
             '</span>' +
+            (searchNote ? '<span class="text-[11px] text-gray-400">' + escapeHtml(searchNote) + '</span>' : '') +
+            (ep.air_date
+              ? '<span class="text-[11px] text-gray-500">Airs: ' + escapeHtml(ep.air_date) + '</span>'
+              : '') +
+            '</div>' +
+            '<div class="ml-auto flex items-center justify-end gap-3 shrink-0">' +
             renderIconAction(
               'search',
               'Search S' +
@@ -1141,7 +1640,8 @@ export function renderSeasonAccordion(data) {
             season.season_number +
             '-' +
             ep.episode_number +
-            '" class="pl-8 pr-3 pb-3 pt-0.5 space-y-1.5">' +
+            '" class="px-1 pb-2 pt-0.5 space-y-1.5 lg:pl-8 lg:pr-3 lg:pb-3">' +
+            renderSearchStateLine(searchKey) +
             episodeBucketHtml +
             '</div>' +
             '</details>'
@@ -1158,14 +1658,18 @@ export function renderSeasonAccordion(data) {
         '" class="group rounded-xl border border-gray-700/60 bg-surface-850" ontoggle="window.updateTvAccordionControls && window.updateTvAccordionControls()"' +
         (seasonHasStaged ? ' open' : '') +
         '>' +
-        '<summary class="flex flex-col gap-2 px-4 py-4 lg:px-5 cursor-pointer hover:bg-surface-800 transition-colors">' +
-        '<div class="flex flex-wrap items-center gap-3.5 lg:flex-nowrap">' +
+        '<summary class="flex flex-col lg:gap-2 px-2.5 py-2 lg:px-5 lg:py-4 cursor-pointer hover:bg-surface-800 transition-colors">' +
+        '<div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 lg:flex-nowrap">' +
         '<svg class="accordion-chevron w-4 h-4 text-gray-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>' +
         '<span class="text-white font-medium text-[15px]">Season ' +
         season.season_number +
         '</span>' +
-        '<span class="min-w-0 text-xs text-gray-500 truncate">' +
-        escapeHtml(availableText) +
+        '<span class="order-last min-w-0 basis-full text-xs text-gray-400 lg:order-none lg:basis-auto" data-season-counts="' +
+        requestId +
+        '-' +
+        season.season_number +
+        '">' +
+        escapeHtml(seasonCountsText(requestId, season)) +
         '</span>' +
         packsChip +
         '<span class="lg:ml-auto shrink-0"><span class="badge ' +
@@ -1173,6 +1677,7 @@ export function renderSeasonAccordion(data) {
         '">' +
         escapeHtml(season.status || 'unknown') +
         '</span></span>' +
+        '<span class="ml-auto shrink-0 lg:ml-0">' +
         renderIconAction(
           'search',
           'Search Season ' + season.season_number + ' again',
@@ -1182,10 +1687,11 @@ export function renderSeasonAccordion(data) {
             season.season_number +
             '); event.preventDefault(); event.stopPropagation();"',
         ) +
+        '</span>' +
         '</div>' +
         seasonLinks +
         '</summary>' +
-        '<div class="px-4 pb-5 pt-4 lg:px-5 space-y-2.5 border-t border-gray-700/40">' +
+        '<div class="px-1.5 pb-3 pt-2 lg:px-5 lg:pb-5 lg:pt-4 space-y-2.5 border-t border-gray-700/40">' +
         renderSeasonPacksDrawer(requestId, season, seasonPacks, seasonStagedPacks) +
         episodeListHtml +
         '</div>' +
@@ -1195,7 +1701,12 @@ export function renderSeasonAccordion(data) {
     .join('');
 
   const allSection =
-    '<div class="space-y-3.5"' + (scope === 'all' ? '' : ' hidden') + '>' + panelToggle + seasonAccordion + '</div>';
+    '<div class="space-y-3.5"' +
+    renderPanelAttrs(requestId, 'all', scope) +
+    '>' +
+    panelToggle +
+    seasonAccordion +
+    '</div>';
 
   // ── Section: Season packs (per-season groups + multi-season group) ──
   const packsHelperRow =
@@ -1216,10 +1727,8 @@ export function renderSeasonAccordion(data) {
     })
     .join('');
   const seasonPacksSection =
-    '<div id="scope-season-packs-' +
-    requestId +
-    '" class="space-y-3"' +
-    (scope === 'season_packs' ? '' : ' hidden') +
+    '<div class="space-y-3"' +
+    renderPanelAttrs(requestId, 'season_packs', scope) +
     '>' +
     packsHelperRow +
     seasonPackGroups +
@@ -1237,12 +1746,11 @@ export function renderSeasonAccordion(data) {
     ')" class="rounded-md border border-gray-600/80 bg-surface-900/70 px-2.5 py-1 text-xs font-medium text-gray-200 transition-colors hover:border-brand-400/70 hover:bg-surface-800 hover:text-white">Search complete series</button>' +
     '</div>';
   const completeSeriesSection =
-    '<div id="scope-complete-series-' +
-    requestId +
-    '" class="space-y-2"' +
-    (scope === 'complete_series' ? '' : ' hidden') +
+    '<div class="space-y-2"' +
+    renderPanelAttrs(requestId, 'complete_series', scope) +
     '>' +
     completeSeriesHelperRow +
+    renderSearchStateLine('multi:' + requestId) +
     renderStagedPackRows(stagedPacksMissingFromRows(stagedCompleteSeries, completeSeriesReleases)) +
     (completeSeriesReleases.length
       ? '<ul class="divide-y divide-gray-700/40 rounded-xl border border-gray-700/60 bg-surface-850">' +
@@ -1252,10 +1760,27 @@ export function renderSeasonAccordion(data) {
           })
           .join('') +
         '</ul>'
-      : '<div class="text-gray-500 text-sm py-2">No complete-series results yet. Search complete series to fetch fresh results from your indexers.</div>') +
+      : searchFailed('multi:' + requestId)
+        ? ''
+        : '<div class="text-gray-500 text-sm py-2">No complete-series results yet. Search complete series to fetch fresh results from your indexers.</div>') +
     '</div>';
 
-  return '<div class="space-y-4">' + scopeChipBar + allSection + seasonPacksSection + completeSeriesSection + '</div>';
+  const stagedSection =
+    '<div class="space-y-2"' +
+    renderPanelAttrs(requestId, 'staged', scope) +
+    '>' +
+    renderStagedPanel(requestId, stagedItems, approvedItems) +
+    '</div>';
+
+  return (
+    '<div class="space-y-3">' +
+    tabBar +
+    allSection +
+    seasonPacksSection +
+    completeSeriesSection +
+    stagedSection +
+    '</div>'
+  );
 }
 
 export async function markEpisodeAvailable(requestId, episodeId) {
@@ -1264,7 +1789,7 @@ export async function markEpisodeAvailable(requestId, episodeId) {
       method: 'POST',
     });
     if (!response.ok) throw new Error('Server error: ' + response.status);
-    window.openRequestDetails(requestId);
+    await window.reloadOpenDetailsIfActive(requestId);
   } catch (e) {
     console.error('Failed to mark episode available:', e);
   }
@@ -1276,86 +1801,88 @@ export async function markSeasonAvailable(requestId, seasonId) {
       method: 'POST',
     });
     if (!response.ok) throw new Error('Server error: ' + response.status);
-    window.openRequestDetails(requestId);
+    await window.reloadOpenDetailsIfActive(requestId);
   } catch (e) {
     console.error('Failed to mark season available:', e);
   }
 }
 
-// Stream a per-season pack search into every pack container for that season —
-// the inline drawer in the "All results" scope and the season group in the
-// "Season packs" scope share the same data attribute. Results are persisted
-// server-side, so on completion the details modal reloads (preserving UI
-// state) to rebuild counts, chips, and groups from the cached payload.
-export function searchSeasonPacks(requestId, seasonNumber) {
+// Queue a TV search. `onResults` paints the streamed rows; the details reload
+// then rebuilds counts from the persisted data. Resolves when the search ends,
+// with 'complete', 'error' or 'cancelled'.
+function queueTvSearch(requestId, key, url, title, onResults) {
   return new Promise(function (resolve) {
-    var containers = document.querySelectorAll('[data-season-pack-results="' + requestId + '-' + seasonNumber + '"]');
-    if (!containers.length) return resolve();
-    var drawer = document.getElementById('season-packs-details-' + requestId + '-' + seasonNumber);
-    if (drawer) drawer.open = true;
-    containers.forEach(function (c) {
-      c.innerHTML = renderSearchLoadingState('Searching season packs...');
-    });
-    window.startTvSearchProgress(
-      '/requests/' + requestId + '/seasons/' + seasonNumber + '/season-packs/search/stream',
-      'Season ' + seasonNumber + ' packs',
+    const accepted = window.startTvSearchProgress(
+      url,
+      title,
       async function (data) {
-        var releases = (data.releases || []).filter(function (r) {
-          return !isMultiSeasonRelease(r);
-        });
-        var season = findDetailsSeason(requestId, seasonNumber);
-        var rows = releases.length
-          ? releases
-              .map(function (r) {
-                return renderPackRow(r, requestId, season);
-              })
-              .join('')
-          : '<div class="text-gray-500 text-sm py-2">No season pack results found.</div>';
-        containers.forEach(function (c) {
-          c.innerHTML = rows;
-        });
-        await window.reloadOpenDetailsIfActive(requestId);
-        resolve();
+        try {
+          // An incomplete search with no rows must not claim there are none.
+          if (!data.warning || data.releases?.length) onResults(data.releases || []);
+          await window.reloadOpenDetailsIfActive?.(requestId);
+        } finally {
+          resolve('complete');
+        }
       },
-      function () {
-        resolve();
+      async function (data) {
+        const outcome = data?.phase === 'cancelled' ? 'cancelled' : 'error';
+        try {
+          // Partial results may be saved. A cancelled search needs no reload.
+          if (outcome === 'error') await window.reloadOpenDetailsIfActive?.(requestId);
+        } finally {
+          resolve(outcome);
+        }
       },
+      null,
+      { key },
     );
+    if (accepted === false) resolve();
   });
 }
 
-// Stream a multi-season pack search into the "Multi-season packs" group in the
-// "Season packs" scope tab.
+// Stream a per-season pack search into every pack container for that season:
+// the inline drawer in the Episodes tab and the group in the Season packs tab.
+export function searchSeasonPacks(requestId, seasonNumber) {
+  const selector = '[data-season-pack-results="' + requestId + '-' + seasonNumber + '"]';
+  if (!document.querySelector(selector)) return Promise.resolve();
+  const drawer = document.getElementById('season-packs-details-' + requestId + '-' + seasonNumber);
+  if (drawer) drawer.open = true;
+  return queueTvSearch(
+    requestId,
+    'season:' + requestId + ':' + seasonNumber,
+    '/requests/' + requestId + '/seasons/' + seasonNumber + '/season-packs/search/stream',
+    'Season ' + seasonNumber + ' packs',
+    function (results) {
+      const releases = results.filter((r) => !isMultiSeasonRelease(r));
+      const season = findDetailsSeason(requestId, seasonNumber);
+      const rows = releases.length
+        ? releases.map((r) => renderPackRow(r, requestId, season)).join('')
+        : '<div class="text-gray-500 text-sm py-2">No season pack results found.</div>';
+      document.querySelectorAll(selector).forEach((c) => {
+        c.innerHTML = rows;
+      });
+    },
+  );
+}
+
+// Stream a multi-season pack search into the "Multi-season packs" group.
 export function searchMultiSeasonPacks(requestId) {
-  return new Promise(function (resolve) {
-    var containers = document.querySelectorAll('[data-multi-season-pack-results="' + requestId + '"]');
-    if (!containers.length) return resolve();
-    containers.forEach(function (c) {
-      c.innerHTML = renderSearchLoadingState('Searching multi-season packs...');
-    });
-    window.startTvSearchProgress(
-      '/requests/' + requestId + '/multi-season-packs/search/stream',
-      'Multi-season packs',
-      async function (data) {
-        var releases = data.releases || [];
-        var rows = releases.length
-          ? releases
-              .map(function (r) {
-                return renderPackRow(r, requestId, null);
-              })
-              .join('')
-          : '<div class="text-gray-500 text-sm py-2">No multi-season or complete-series results found.</div>';
-        containers.forEach(function (c) {
-          c.innerHTML = rows;
-        });
-        await window.reloadOpenDetailsIfActive(requestId);
-        resolve();
-      },
-      function () {
-        resolve();
-      },
-    );
-  });
+  const selector = '[data-multi-season-pack-results="' + requestId + '"]';
+  if (!document.querySelector(selector)) return Promise.resolve();
+  return queueTvSearch(
+    requestId,
+    'multi:' + requestId,
+    '/requests/' + requestId + '/multi-season-packs/search/stream',
+    'Multi-season packs',
+    function (releases) {
+      const rows = releases.length
+        ? releases.map((r) => renderPackRow(r, requestId, null)).join('')
+        : '<div class="text-gray-500 text-sm py-2">No multi-season or complete-series results found.</div>';
+      document.querySelectorAll(selector).forEach((c) => {
+        c.innerHTML = rows;
+      });
+    },
+  );
 }
 
 // "Search all seasons" in the Season packs tab: run the per-season pack
@@ -1373,7 +1900,7 @@ export async function searchAllSeasonPacks(requestId, btn = null) {
   }
   try {
     for (var i = 0; i < seasons.length; i++) {
-      await searchSeasonPacks(requestId, seasons[i].season_number);
+      if ((await searchSeasonPacks(requestId, seasons[i].season_number)) === 'cancelled') return;
     }
     await searchMultiSeasonPacks(requestId);
   } finally {
@@ -1387,24 +1914,23 @@ export async function searchAllSeasonPacks(requestId, btn = null) {
 }
 
 export async function searchEpisode(requestId, seasonNumber, episodeNumber) {
-  var details = document.getElementById('episode-details-' + requestId + '-' + seasonNumber + '-' + episodeNumber);
-  var container = document.getElementById('episode-search-' + requestId + '-' + seasonNumber + '-' + episodeNumber);
-  if (!container) return;
+  const suffix = requestId + '-' + seasonNumber + '-' + episodeNumber;
+  if (!document.getElementById('episode-search-' + suffix)) return;
+  const details = document.getElementById('episode-details-' + suffix);
   if (details) details.open = true;
-  container.innerHTML = renderSearchLoadingState('Searching episode...');
   const episodeLabel = 'S' + String(seasonNumber).padStart(2, '0') + 'E' + String(episodeNumber).padStart(2, '0');
-  window.startTvSearchProgress(
+  await queueTvSearch(
+    requestId,
+    episodeSearchKey(requestId, seasonNumber, episodeNumber),
     '/requests/' + requestId + '/seasons/' + seasonNumber + '/episodes/' + episodeNumber + '/search/stream',
     episodeLabel,
-    async function (data) {
+    function (releases) {
+      // Look the container up now: a re-render may have replaced it.
+      const container = document.getElementById('episode-search-' + suffix);
+      if (!container) return;
       container.innerHTML =
-        (data.releases || [])
-          .map(function (r) {
-            return renderReleaseCard(r, requestId);
-          })
-          .join('') || '<div class="text-gray-500 text-sm py-2">No results found for this episode.</div>';
-      // Refresh the details modal to update episode status badge, season counts, and active stage banner
-      await window.reloadOpenDetailsIfActive(requestId);
+        releases.map((r) => renderReleaseCard(r, requestId, { bucket: true })).join('') ||
+        '<div class="text-gray-500 text-sm py-2">No results found for this episode.</div>';
     },
   );
 }
@@ -1412,7 +1938,7 @@ export async function searchEpisode(requestId, seasonNumber, episodeNumber) {
 async function submitReleaseAction(btn, approveNow = false) {
   const url = btn.dataset.stageUrl;
   const fields = JSON.parse(btn.dataset.stageFields || '{}');
-  const stagedScope = JSON.parse(btn.dataset.stageScope || '{}');
+  const requestId = dashboardState.currentRequestId;
   btn.disabled = true;
   btn.setAttribute('aria-busy', 'true');
   btn.classList.add('opacity-50');
@@ -1436,12 +1962,7 @@ async function submitReleaseAction(btn, approveNow = false) {
     window.showToast(payload.message || (approveNow ? 'Release approved and sent' : 'Active staged selection updated'));
     await Promise.all([
       window.refreshStagedTabData ? window.refreshStagedTabData() : Promise.resolve(),
-      dashboardState.currentRequestId
-        ? window.openRequestDetails(dashboardState.currentRequestId, dashboardState.currentDetailsIndex, {
-            preserveUiState: true,
-            focusTvScope: approveNow ? null : stagedScope,
-          })
-        : Promise.resolve(),
+      requestId ? window.reloadOpenDetailsIfActive?.(requestId) : Promise.resolve(),
     ]);
   } catch (err) {
     btn.disabled = false;
@@ -1474,7 +1995,7 @@ export async function rejectRelease(btn, requestId, releaseId) {
     }
     const payload = await response.json().catch(() => ({}));
     window.showToast(payload.message || 'Release rejected');
-    await window.openRequestDetails(requestId, dashboardState.currentDetailsIndex, { preserveUiState: true });
+    await window.reloadOpenDetailsIfActive?.(requestId);
   } catch (err) {
     btn.disabled = false;
     btn.removeAttribute('aria-busy');
@@ -1499,7 +2020,7 @@ export async function stageIndividualEpisodes(btn, requestId, seasonNumber) {
     const payload = await resp.json().catch(() => ({}));
     window.showToast(payload.message || 'Individual episode releases staged');
     window.refreshStagedTabData();
-    await window.openRequestDetails(requestId, dashboardState.currentDetailsIndex, { preserveUiState: true });
+    await window.reloadOpenDetailsIfActive?.(requestId);
   } catch (err) {
     btn.disabled = false;
     btn.textContent = originalText;
@@ -1507,54 +2028,46 @@ export async function stageIndividualEpisodes(btn, requestId, seasonNumber) {
   }
 }
 
-// Inline Approve/Discard on a staged release card. Mirrors `postStagedAction`
-// (staged.js): POST `redirect_to='/?tab=staged'` to the action URL, then refresh
-// the staged tab and reload the open details modal so the card re-renders with
-// the new staged state. Disables the clicked button and shows "…" while in
-// flight.
+// Inline Approve/Discard on a staged release. Refreshes the staged tab and the
+// open details modal in place; expanded rows, scroll and tab stay as they are.
 export async function inlineStagedAction(actionUrl, btn = null) {
+  const torrentId = Number(actionUrl.match(/\/staged\/(\d+)\//)?.[1] || 0);
+  const requestId = dashboardState.currentRequestId;
+  if (busyStagedIds.has(torrentId) || busyBulkRequests.has(requestId)) return;
   const originalContent = btn ? btn.innerHTML : '';
-  const approvedEpisodeDetailsId = actionUrl.endsWith('/approve')
-    ? btn?.closest?.('details[id^="episode-details-"]')?.id || null
-    : null;
+  if (torrentId) busyStagedIds.add(torrentId);
   if (btn) {
     btn.disabled = true;
     btn.setAttribute?.('aria-busy', 'true');
     btn.innerHTML = '<span aria-hidden="true">…</span>';
   }
+  const restoreButton = () => {
+    if (!btn) return;
+    btn.disabled = false;
+    btn.removeAttribute?.('aria-busy');
+    btn.innerHTML = originalContent;
+  };
   try {
     const formData = new FormData();
     formData.append('redirect_to', '/?tab=staged');
     const { response, cancelled } = await postWithConfirm(actionUrl, formData, promptEachWarning('Approve anyway?'));
-    if (cancelled) return;
+    if (cancelled) {
+      restoreButton();
+      return;
+    }
     if (!response.ok) {
       const errorData = await response.json().catch(() => null);
       throw new Error(errorData?.detail || errorData?.message || `Server error: ${response.status}`);
     }
     const data = await response.json().catch(() => ({}));
-    // These are independent reads; run them concurrently so approval does
-    // not wait for a full staged-tab render before updating open details.
-    await Promise.all([
-      window.refreshStagedTabData ? window.refreshStagedTabData() : Promise.resolve(),
-      window.openRequestDetails && dashboardState.currentRequestId
-        ? window.openRequestDetails(dashboardState.currentRequestId, dashboardState.currentDetailsIndex, {
-            preserveUiState: true,
-          })
-        : Promise.resolve(),
-    ]);
-    if (approvedEpisodeDetailsId) {
-      const approvedEpisodeDetails = document.getElementById(approvedEpisodeDetailsId);
-      if (approvedEpisodeDetails) approvedEpisodeDetails.open = false;
-      if (window.updateTvAccordionControls) window.updateTvAccordionControls();
-    }
+    await refreshAfterStagedAction(requestId, data);
     window.showToast(data.message || 'Staged torrent updated');
   } catch (err) {
-    if (btn) {
-      btn.disabled = false;
-      btn.removeAttribute?.('aria-busy');
-      btn.innerHTML = originalContent;
-    }
+    restoreButton();
     window.showToast('Error: ' + err.message);
+  } finally {
+    busyStagedIds.delete(torrentId);
+    syncStagedControls(requestId);
   }
 }
 
@@ -1640,6 +2153,7 @@ export function focusTvEpisode(requestId, seasonNumber, episodeNumber) {
     'episode-details-' + requestId + '-' + seasonNumber + '-' + episodeNumber,
   );
   if (!seasonDetails || !targetDetails) return;
+  window.setDetailsScope?.(requestId, 'all');
   document
     .querySelectorAll('#request-details-releases details[id^="episode-details-' + requestId + '-"]')
     .forEach(function (details) {
@@ -1698,6 +2212,7 @@ Object.assign(window, {
   renderSearchLoadingState,
   renderMovieSearchLoadingState,
   renderSeasonAccordion,
+  showCountsText,
   formatRelativePublishAge,
   isEpisodeComplete,
   markEpisodeAvailable,
@@ -1711,6 +2226,12 @@ Object.assign(window, {
   rejectRelease,
   stageIndividualEpisodes,
   inlineStagedAction,
+  bulkDetailsStagedAction,
+  toggleDetailsStagedSelection,
+  toggleDetailsStagedAll,
+  syncSearchIndicators,
+  showDetailsTab,
+  handleDetailsTabKey,
   focusTvEpisode,
   focusStagedTvScope,
   openStagedRequestDetailsFromElement,

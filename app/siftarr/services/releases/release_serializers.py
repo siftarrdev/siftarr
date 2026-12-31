@@ -15,6 +15,7 @@ from app.siftarr.services.releases.release_parser import (
     cached_parse_release_coverage,
     is_exact_single_episode_release,
     is_multi_episode_release,
+    named_episode_numbers,
     parse_stored_release_coverage,
 )
 from app.siftarr.services.utils.type_utils import (
@@ -372,6 +373,7 @@ def serialize_target_scope(
                 "type": "multi_episode_pack",
                 "season_number": scoped_season_number,
                 "first_episode_number": scoped_episode_number,
+                "episode_numbers": sorted(named_episode_numbers(title)),
             }
         return {"type": "unknown"}
 
@@ -408,6 +410,12 @@ def scope_to_episode_set(
         en = scope_dict.get("episode_number")
         if isinstance(sn, int) and isinstance(en, int):
             return {(sn, en)}
+        return set()
+    if scope_type == "multi_episode_pack":
+        sn = scope_dict.get("season_number")
+        numbers = scope_dict.get("episode_numbers")
+        if isinstance(sn, int) and isinstance(numbers, list):
+            return {(sn, en) for en in numbers if isinstance(en, int)}
         return set()
     if scope_type in {"season_pack", "multi_season_pack"}:
         season_numbers = scope_dict.get("season_numbers")
@@ -480,6 +488,14 @@ def serialize_active_staged_torrent(
         "status": staged_torrent.status,
         "selection_source": staged_torrent.selection_source,
         "target_scope": serialize_target_scope(media_type=media_type, title=staged_torrent.title),
+        "size": staged_torrent.size,
+        "score": staged_torrent.score,
+        "indexer": staged_torrent.indexer,
+        "seeders": staged_torrent.seeders_snapshot,
+        # Stored as naive UTC.
+        "created_at": staged_torrent.created_at.replace(tzinfo=UTC).isoformat()
+        if staged_torrent.created_at
+        else None,
     }
     info_hash = release_identity.get("info_hash")
     model_magnet = getattr(staged_torrent, "magnet_url", None)

@@ -5,7 +5,7 @@ import re
 from collections.abc import Awaitable, Callable
 from copy import copy
 from time import perf_counter
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,11 +14,18 @@ from app.siftarr.config import get_settings
 from app.siftarr.models import EventType
 from app.siftarr.models.episode import Episode
 from app.siftarr.models.release import Release
-from app.siftarr.models.request import MediaType
+from app.siftarr.models.request import MediaType, RequestStatus
 from app.siftarr.models.request import Request as RequestModel
+from app.siftarr.models.search_history import SearchRun
 from app.siftarr.models.season import Season
+from app.siftarr.models.staged_torrent import STAGED_STATUS_APPROVED, StagedTorrent
 from app.siftarr.services.dashboard.dashboard_service import TVSearchData
-from app.siftarr.services.dashboard.tv_enrichment_service import TVEnrichmentService
+from app.siftarr.services.dashboard.tv_enrichment_service import (
+    EPISODE_SEARCH_MODE,
+    TVEnrichmentService,
+    approved_covers_episode,
+    live_approved_torrents,
+)
 from app.siftarr.services.decisions.movie_decision_service import MovieDecisionService
 from app.siftarr.services.decisions.rule_engine import (
     ReleaseEvaluation,
@@ -40,7 +47,9 @@ from app.siftarr.services.releases.release_parser import (
 from app.siftarr.services.releases.release_serializers import (
     apply_known_season_metadata,
     finalize_releases,
+    scope_to_episode_set,
     season_pack_release_sort_key,
+    serialize_active_staged_torrent,
     serialize_stored_evaluated_release,
 )
 from app.siftarr.services.releases.release_storage import (
@@ -53,6 +62,7 @@ from app.siftarr.services.releases.release_validation_service import (
     identity_warning,
 )
 from app.siftarr.services.releases.staging_service import StagingService
+from app.siftarr.services.search_history_service import SearchHistoryService
 from app.siftarr.services.utils.media_helpers import extract_media_title_and_year
 
 logger = logging.getLogger(__name__)
@@ -113,6 +123,8 @@ class SearchService:
             request_id=request.id,
             details={"title": request.title, "media_type": request.media_type.value},
         )
+        # Release the write lock before the network calls below.
+        await self.db.commit()
 
         runtime_settings = get_settings()
 
@@ -212,6 +224,7 @@ class SearchService:
         return TVSearchData(
             releases=finalize_releases(releases, sort_key=season_pack_release_sort_key),
             scope=scope,
+            warning=getattr(result, "warning", None),
         )
 
     async def search_multi_season_packs(
@@ -233,13 +246,26 @@ class SearchService:
         season_numbers = await self._requested_season_numbers(request)
         if not season_numbers and known_total_seasons:
             season_numbers = list(range(1, known_total_seasons + 1))
-        results = [
-            await self._search_tv_season_sweep(request, season_number=season)
-            for season in season_numbers
-        ]
+        total_queries = len(season_numbers) + 1
+        results: list[Any] = []
+
+        async def report(label: str) -> None:
+            if progress_callback is not None:
+                await progress_callback(
+                    {
+                        "phase": "pack_query_done",
+                        "percent": 10 + int(len(results) / total_queries * 80),
+                        "message": f"{label} searched ({len(results)} of {total_queries}).",
+                    }
+                )
+
+        for season in season_numbers:
+            results.append(await self._search_tv_season_sweep(request, season_number=season))
+            await report(f"Season {season}")
         broad_result = await self._search_tv_packs_broad(request)
         if broad_result is not None:
             results.append(broad_result)
+            await report("Complete series")
         result = self._combine_tv_results(results)
         if result.error:
             return TVSearchData(
@@ -273,6 +299,7 @@ class SearchService:
             releases=finalize_releases(releases, sort_key=season_pack_release_sort_key),
             known_total_seasons=known_total_seasons,
             scope=scope,
+            warning=getattr(result, "warning", None),
         )
 
     async def search_episode(
@@ -293,12 +320,41 @@ class SearchService:
             "season_number": season_number,
             "episode_number": episode_number,
         }
+        history = SearchHistoryService(self.db)
+        run = await history.start_run(
+            request.id,
+            trigger="manual",
+            search_mode=EPISODE_SEARCH_MODE,
+            scope={"media_type": "tv", **scope},
+        )
+        await self.db.commit()
+        run_id = run.id
+        try:
+            return await self._run_episode_search(
+                request, run, scope=scope, progress_callback=progress_callback
+            )
+        except BaseException as exc:  # includes cancellation, which must not leave it running
+            await history.abandon_run(run_id, exc)
+            raise
+
+    async def _run_episode_search(
+        self,
+        request: Any,
+        run: SearchRun,
+        *,
+        scope: dict[str, object],
+        progress_callback: SearchProgressCallback | None,
+    ) -> TVSearchData:
+        history = SearchHistoryService(self.db)
+        season_number = cast(int, scope["season_number"])
+        episode_number = cast(int, scope["episode_number"])
         episode_result = await self._search_tv_episode_exact(
             request,
             season=season_number,
             episode=episode_number,
         )
         if episode_result.error:
+            await history.fail_run(run, episode_result.error)
             return TVSearchData(releases=[], scope=scope, error=episode_result.error)
         exact_rows = await self._persist_tv_evaluations(
             request,
@@ -309,7 +365,22 @@ class SearchService:
         releases = self._filter_serialize_stored_tv_releases(exact_rows, scope=scope)
 
         # ── Auto-stage the best passing release ────────────────────────
-        await self._auto_stage_best_stored_episode(request, exact_rows, scope=scope)
+        staged = await self._auto_stage_best_stored_episode(request, exact_rows, scope=scope)
+
+        shown_rows = [
+            row for row in exact_rows if self._stored_release_matches_display_scope(row, scope)
+        ]
+        evaluations = [self._evaluation_from_stored_release(row) for row in shown_rows]
+        await history.finalize_run(
+            run,
+            evaluations=evaluations,
+            stored_releases_by_key={
+                get_release_persistence_key(title=row.title, info_hash=row.info_hash): row
+                for row in shown_rows
+            },
+            outcome="staged" if staged else "completed",
+            counts=history.summarize_counts(evaluations, staged=int(staged)),
+        )
 
         return TVSearchData(
             releases=finalize_releases(releases),
@@ -322,11 +393,13 @@ class SearchService:
         changed_count: int,
         progress_callback: SearchProgressCallback | None,
     ) -> None:
-        """Commit cache rows before announcing them to detached SSE readers."""
-        if not changed_count:
-            return
+        """Commit cache rows before announcing them to detached SSE readers.
+
+        Commits even with nothing to announce, so that no write transaction stays
+        open across the network calls that follow.
+        """
         await self.db.commit()
-        if progress_callback is not None:
+        if changed_count and progress_callback is not None:
             await progress_callback(
                 {
                     "phase": "results_updated",
@@ -478,7 +551,8 @@ class SearchService:
 
     async def _auto_stage_best_stored_episode(
         self, request: Any, releases: list[Release], *, scope: dict[str, object]
-    ) -> None:
+    ) -> bool:
+        """Stage the best passing release, unless the episode is already downloading."""
         candidates = [
             release
             for release in releases
@@ -486,8 +560,12 @@ class SearchService:
             and release.seeders > 0
             and self._stored_release_matches_display_scope(release, scope)
         ]
-        if not candidates:
-            return
+        if not candidates or await self._is_episode_downloading(
+            request.id,
+            cast(int, scope["season_number"]),
+            cast(int, scope["episode_number"]),
+        ):
+            return False
         stored_release = max(candidates, key=lambda release: release.score)
         try:
             await StagingService(self.db).use_releases(
@@ -501,6 +579,53 @@ class SearchService:
                 request.id,
                 stored_release.title,
             )
+            return False
+        return True
+
+    async def _is_episode_downloading(
+        self, request_id: int, season_number: int, episode_number: int
+    ) -> bool:
+        episode = (
+            await self.db.execute(
+                select(Episode.status, Episode.air_date)
+                .join(Season, Episode.season_id == Season.id)
+                .where(
+                    Season.request_id == request_id,
+                    Season.season_number == season_number,
+                    Episode.episode_number == episode_number,
+                )
+            )
+        ).first()
+        status, air_date = episode if episode else (None, None)
+        result = await self.db.execute(
+            select(StagedTorrent).where(
+                StagedTorrent.request_id == request_id,
+                StagedTorrent.status == STAGED_STATUS_APPROVED,
+            )
+        )
+        approved = await live_approved_torrents(
+            self.db,
+            [
+                serialize_active_staged_torrent(torrent, media_type=MediaType.TV)
+                for torrent in result.scalars().all()
+            ],
+        )
+        season_numbers = list(
+            await self.db.scalars(
+                select(Season.season_number).where(Season.request_id == request_id)
+            )
+        )
+        covered = approved_covers_episode(
+            approved, season_number, episode_number, season_numbers, air_date
+        )
+        if covered or status != RequestStatus.DOWNLOADING:
+            return covered
+        # The stored status outlives a dead torrent. Keep blocking only if a live
+        # torrent has contents that its title does not reveal.
+        return any(
+            not scope_to_episode_set(torrent["target_scope"], season_numbers)
+            for torrent in approved
+        )
 
     async def _search_tv_episode_exact(
         self,
@@ -601,11 +726,12 @@ class SearchService:
         first = copy(results[0])
         releases = []
         seen: set[str] = set()
-        errors = []
+        errors: list[str] = []
         total_time = 0
         for result in results:
-            if getattr(result, "error", None) and not getattr(result, "releases", None):
-                errors.append(result.error)
+            error = getattr(result, "error", None) or getattr(result, "warning", None)
+            if error:
+                errors.append(error)
             total_time += getattr(result, "query_time_ms", 0)
             for release in getattr(result, "releases", []):
                 key = (
@@ -619,7 +745,14 @@ class SearchService:
                 releases.append(release)
         first.releases = releases
         first.query_time_ms = total_time
-        first.error = "; ".join(errors) if errors and not releases else None
+        message = (
+            f"{len(errors)} of {len(results)} indexer queries failed: "
+            + "; ".join(dict.fromkeys(errors))
+            if errors
+            else None
+        )
+        first.error = None if releases else message
+        first.warning = message if releases else None
         return first
 
     async def _build_rule_engine(self, *, media_type: str) -> RuleEngine:

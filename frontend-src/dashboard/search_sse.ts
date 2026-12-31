@@ -3,8 +3,47 @@
 // ==========================
 // Reusable SSE-based search progress panel for the dashboard.
 
+// One search stream runs at a time; later searches wait in `searchQueue`.
 let activeSearchEventSource = null;
-let activeTvSearchCancelUrl = null;
+let activeSearchJob = null;
+let hidePanelTimer = null;
+const searchQueue = [];
+// The server sends a heartbeat every 15 s, so this long without any event means
+// the stream is dead.
+const INACTIVITY_TIMEOUT_MS = 60000;
+let inactivityTimeoutMs = INACTIVITY_TIMEOUT_MS;
+// key -> { state: 'queued' | 'running' | 'failed' | 'partial', message }. Renderers read this
+// so indicators survive a details re-render.
+const searchStates = new Map();
+
+// Tests shorten the timeout; no argument restores it.
+export function setSearchInactivityTimeout(ms = INACTIVITY_TIMEOUT_MS) {
+  inactivityTimeoutMs = ms;
+}
+
+export function getSearchState(key) {
+  return searchStates.get(key) || null;
+}
+
+export function isSearchPending(key) {
+  const state = searchStates.get(key)?.state;
+  return state === 'queued' || state === 'running';
+}
+
+function setSearchState(key, state, message = '') {
+  if (!key) return;
+  if (state) searchStates.set(key, { state, message });
+  else searchStates.delete(key);
+}
+
+function notifySearchState() {
+  const queueEl = document.getElementById('search-progress-queue');
+  if (queueEl) {
+    queueEl.textContent = searchQueue.length ? searchQueue.length + ' more queued' : '';
+    queueEl.classList.toggle('hidden', !searchQueue.length);
+  }
+  window.syncSearchIndicators?.();
+}
 
 function getProgressBar() {
   return document.getElementById('search-progress-bar');
@@ -53,22 +92,34 @@ function resetProgressPanel() {
   if (subtitle) subtitle.textContent = 'Initializing…';
   if (activeWrap) activeWrap.classList.add('hidden');
   if (activeList) activeList.innerHTML = '';
-  if (cancelButton) {
-    cancelButton.classList.add('hidden');
-    cancelButton.disabled = false;
-    cancelButton.textContent = 'Cancel search';
-  }
+  if (cancelButton) cancelButton.textContent = 'Cancel';
 }
 
-export function closeSearchProgress() {
-  if (activeSearchEventSource) {
-    activeSearchEventSource.close();
-    activeSearchEventSource = null;
-  }
-  activeTvSearchCancelUrl = null;
+function hideProgressPanel() {
+  clearTimeout(hidePanelTimer);
+  hidePanelTimer = null;
   const panel = getProgressPanel();
   if (panel) panel.classList.add('hidden');
   resetProgressPanel();
+}
+
+function closeActiveStream() {
+  clearTimeout(activeSearchJob?.inactivityTimer);
+  activeSearchEventSource?.close();
+  activeSearchEventSource = null;
+}
+
+// Stop the running search and drop the queued ones. Each gets `onError` with
+// phase 'cancelled' so no caller keeps a spinner.
+export function closeSearchProgress() {
+  const cancelled = searchQueue.splice(0);
+  if (activeSearchJob) cancelled.unshift(activeSearchJob);
+  closeActiveStream();
+  activeSearchJob = null;
+  hideProgressPanel();
+  cancelled.forEach((job) => setSearchState(job.key, null));
+  notifySearchState();
+  cancelled.forEach((job) => _invokeCallback(job.onError, { phase: 'cancelled', message: 'Search cancelled' }));
 }
 
 function setPhaseStyles(bar, phase) {
@@ -92,80 +143,127 @@ async function _invokeCallback(cb, data) {
   }
 }
 
-async function _finishSearchEventSource(es, cb, data) {
-  if (activeSearchEventSource === es) activeSearchEventSource = null;
-  activeTvSearchCancelUrl = null;
-  es.close();
-  await _invokeCallback(cb, data);
+// Settles the running job once ('complete', 'error' or 'cancelled'), then
+// starts the next queued one.
+function settleSearchJob(job, phase, data) {
+  if (activeSearchJob !== job) return;
+  closeActiveStream();
+  activeSearchJob = null;
+
+  const failed = phase === 'error';
+  const warning = phase === 'complete' ? data?.warning || data?.result?.warning : '';
+  const reason = failed ? String(data?.message || 'Unknown error').replace(/^Search failed: /, '') : warning || '';
+  const state = failed ? 'failed' : warning ? 'partial' : null;
+  setSearchState(job.key, state, reason);
+  // A later successful search of the same show makes its old failure stale.
+  const showKey = 'request:' + job.key?.split(':')[1];
+  if (phase === 'complete' && !state && job.key && !isSearchPending(showKey)) setSearchState(showKey, null);
+  if (state) {
+    const notice = (failed ? 'Search failed: ' : 'Search incomplete: ') + reason;
+    const status = getProgressStatus();
+    if (status) status.textContent = notice;
+    // With the details modal open the panel and the inline notice already say so,
+    // and a toast would cover the show's buttons. A queued search replaces the panel.
+    if (searchQueue.length || !document.body.classList.contains('details-modal-open')) {
+      window.showToast?.((job.title ? job.title + ': ' : '') + notice);
+    }
+  }
+
+  const bar = getProgressBar();
+  if (bar && phase !== 'cancelled') {
+    bar.style.width = '100%';
+    setPhaseStyles(bar, failed ? 'error' : 'complete');
+  }
+  if (phase === 'complete' && !state && !data?.message) {
+    const status = getProgressStatus();
+    if (status) status.textContent = 'Search complete';
+  }
+  const button = document.getElementById('search-progress-cancel');
+  if (button) button.textContent = 'Close';
+  if (!searchQueue.length) {
+    // A failure stays on screen until the user closes it.
+    if (phase === 'cancelled') hideProgressPanel();
+    else if (!state) hidePanelTimer = setTimeout(hideProgressPanel, 3000);
+  }
+
+  _invokeCallback(phase === 'complete' ? job.onComplete : job.onError, data);
+  startNextSearch();
+  notifySearchState();
 }
 
 // Opens the SSE stream and owns the parts every search mode shares: JSON parsing,
-// the finished flag, complete/error finalization, and the connection-lost handler.
+// complete/error finalization, connection loss and the inactivity timeout.
 // `handleMessage(data, finish)` holds the per-mode message handling. It calls
-// `finish('complete' | 'error', data, afterBar)` on a terminal event.
-function openSearchStream(url, onComplete, onError, handleMessage) {
-  let finished = false;
-
-  const es = new EventSource(url);
+// `finish('complete' | 'error', data)` on a terminal event.
+function openSearchStream(job) {
+  const es = new EventSource(job.url);
   activeSearchEventSource = es;
 
-  const finish = (phase, data, afterBar) => {
-    finished = true;
-    const bar = getProgressBar();
-    const status = getProgressStatus();
-    if (bar) {
-      bar.style.width = '100%';
-      setPhaseStyles(bar, phase);
-    }
-    if (afterBar) afterBar();
-    if (phase === 'error' && status && data.message) {
-      status.textContent = data.message;
-    }
-    _finishSearchEventSource(es, phase === 'complete' ? onComplete : onError, data);
-    if (phase === 'complete') setTimeout(() => closeSearchProgress(), 3000);
+  const finish = (phase, data) => settleSearchJob(job, phase, data);
+  const fail = (message) => finish('error', { phase: 'error', message });
+  const armTimeout = () => {
+    clearTimeout(job.inactivityTimer);
+    job.inactivityTimer = setTimeout(
+      () => fail('No response from the server for ' + Math.round(inactivityTimeoutMs / 1000) + ' seconds.'),
+      inactivityTimeoutMs,
+    );
   };
 
   es.onmessage = (event) => {
+    if (activeSearchJob !== job) return;
+    armTimeout();
     let data;
     try {
       data = JSON.parse(event.data);
     } catch {
       return;
     }
-    handleMessage(data, finish);
+    if (data.phase !== 'heartbeat') job.handleMessage(data, finish);
   };
 
   es.onerror = () => {
-    if (finished) {
-      es.close();
-      activeSearchEventSource = null;
-      return;
-    }
-    const bar = getProgressBar();
-    const status = getProgressStatus();
-    if (bar) {
-      bar.style.width = '100%';
-      setPhaseStyles(bar, 'error');
-    }
-    if (status) status.textContent = 'Connection lost';
     es.close();
-    activeSearchEventSource = null;
-    _invokeCallback(onError, { phase: 'error', message: 'Connection lost' });
+    if (activeSearchJob === job) fail('Connection to the server was lost.');
   };
+
+  armTimeout();
+}
+
+function startNextSearch() {
+  if (activeSearchJob || !searchQueue.length) return;
+  const job = searchQueue.shift();
+  activeSearchJob = job;
+  clearTimeout(hidePanelTimer);
+  hidePanelTimer = null;
+  setSearchState(job.key, 'running');
+  resetProgressPanel();
+  const panel = getProgressPanel();
+  if (panel) panel.classList.remove('hidden');
+  try {
+    job.prepare();
+    openSearchStream(job);
+  } catch (error) {
+    settleSearchJob(job, 'error', { phase: 'error', message: error.message });
+  }
+}
+
+// Returns false when a search with the same key is already queued or running.
+function enqueueSearch(job) {
+  if (job.key && isSearchPending(job.key)) return false;
+  searchQueue.push(job);
+  setSearchState(job.key, 'queued');
+  startNextSearch();
+  notifySearchState();
+  return true;
 }
 
 export function startSearchProgress(requestId, title, onComplete, onError) {
-  closeSearchProgress();
-  resetProgressPanel();
-
-  const panel = getProgressPanel();
-  if (panel) panel.classList.remove('hidden');
-
-  const titleEl = getProgressTitle();
-  if (titleEl && title) titleEl.textContent = title;
-
   const url = '/requests/' + requestId + '/search/stream';
-  openSearchStream(url, onComplete, onError, (data, finish) => {
+  const prepare = () => {
+    const titleEl = getProgressTitle();
+    if (titleEl && title) titleEl.textContent = title;
+  };
+  const handleMessage = (data, finish) => {
     const bar = getProgressBar();
     const status = getProgressStatus();
     const titleEl = getProgressTitle();
@@ -212,37 +310,34 @@ export function startSearchProgress(requestId, title, onComplete, onError) {
           break;
       }
     }
-  });
+  };
+  return enqueueSearch({ key: 'request:' + requestId, url, title, prepare, handleMessage, onComplete, onError });
 }
 
 export function startBulkSearchProgress(requestIds, titles, onComplete, onError, options) {
-  closeSearchProgress();
-  resetProgressPanel();
+  const prepare = () => {
+    const titleEl = getProgressTitle();
+    if (titleEl) titleEl.textContent = 'Bulk Search';
 
-  const panel = getProgressPanel();
-  if (panel) panel.classList.remove('hidden');
-
-  const titleEl = getProgressTitle();
-  if (titleEl) titleEl.textContent = 'Bulk Search';
-
-  const activeWrap = getProgressActiveWrap();
-  const activeList = getProgressActiveList();
-  if (activeWrap && titles && titles.length > 0) {
-    activeWrap.classList.remove('hidden');
-    if (activeList) {
-      activeList.innerHTML = titles
-        .map(function (t) {
-          return (
-            '<li class="text-xs truncate" data-bulk-title="' +
-            window.escapeHtml(t) +
-            '">' +
-            window.escapeHtml(t) +
-            '</li>'
-          );
-        })
-        .join('');
+    const activeWrap = getProgressActiveWrap();
+    const activeList = getProgressActiveList();
+    if (activeWrap && titles && titles.length > 0) {
+      activeWrap.classList.remove('hidden');
+      if (activeList) {
+        activeList.innerHTML = titles
+          .map(function (t) {
+            return (
+              '<li class="text-xs truncate" data-bulk-title="' +
+              window.escapeHtml(t) +
+              '">' +
+              window.escapeHtml(t) +
+              '</li>'
+            );
+          })
+          .join('');
+      }
     }
-  }
+  };
 
   const params = requestIds.map(function (id) {
     return 'request_ids=' + encodeURIComponent(id);
@@ -252,7 +347,7 @@ export function startBulkSearchProgress(requestIds, titles, onComplete, onError,
   }
   const query = params.join('&');
   const url = '/requests/bulk/search/stream' + (query ? '?' + query : '');
-  openSearchStream(url, onComplete, onError, (data, finish) => {
+  const handleMessage = (data, finish) => {
     const bar = getProgressBar();
     const status = getProgressStatus();
     const subtitle = getProgressSubtitle();
@@ -270,7 +365,7 @@ export function startBulkSearchProgress(requestIds, titles, onComplete, onError,
         if (bar) bar.style.width = pct + '%';
       }
       if (data.title && status) {
-        status.textContent = 'Searching: ' + data.title;
+        status.textContent = 'Searched: ' + data.title;
       }
       if (subtitle && data.current !== undefined && data.total !== undefined) {
         subtitle.textContent = data.current + ' of ' + data.total;
@@ -286,54 +381,39 @@ export function startBulkSearchProgress(requestIds, titles, onComplete, onError,
     }
 
     if (data.phase === 'complete') {
-      finish('complete', data, () => {
-        const count = data.results ? data.results.length : 0;
-        if (status) status.textContent = 'Finished — ' + count + ' request(s) processed';
-        if (subtitle) subtitle.textContent = 'Done';
-      });
+      const count = data.results ? data.results.length : 0;
+      if (status) status.textContent = 'Finished — ' + count + ' request(s) processed';
+      if (subtitle) subtitle.textContent = 'Done';
+      finish('complete', data);
     }
 
     if (data.phase === 'error') {
       finish('error', data);
     }
-  });
+  };
+  return enqueueSearch({ key: null, url, title: 'Bulk Search', prepare, handleMessage, onComplete, onError });
 }
 
-export async function cancelActiveTvSearch() {
-  if (!activeTvSearchCancelUrl) return;
-  const button = document.getElementById('search-progress-cancel');
-  if (button) {
-    button.disabled = true;
-    button.textContent = 'Cancelling…';
+// Cancel the running search (queued ones continue), or close a finished panel.
+export function cancelActiveSearch() {
+  const job = activeSearchJob;
+  if (!job) {
+    hideProgressPanel();
+    return;
   }
-  const status = getProgressStatus();
-  if (status) status.textContent = 'Stopping new search queries…';
-  try {
-    const response = await fetch(activeTvSearchCancelUrl, { method: 'POST' });
-    if (!response.ok) throw new Error('HTTP ' + response.status);
-  } catch (error) {
-    if (button) {
-      button.disabled = false;
-      button.textContent = 'Cancel search';
-    }
-    if (status) status.textContent = 'Could not cancel search: ' + error.message;
-  }
+  // Closing the stream also stops the server; the POST covers a proxy that
+  // does not pass the disconnect on.
+  if (job.cancelUrl) fetch(job.cancelUrl, { method: 'POST' }).catch(() => {});
+  settleSearchJob(job, 'cancelled', { phase: 'cancelled', message: 'Search cancelled' });
 }
 
-export function startTvSearchProgress(streamUrl, title, onComplete, onError, cancelUrl = null) {
-  closeSearchProgress();
-  resetProgressPanel();
+export function startTvSearchProgress(streamUrl, title, onComplete, onError, cancelUrl = null, options = {}) {
+  const prepare = () => {
+    const titleEl = getProgressTitle();
+    if (titleEl && title) titleEl.textContent = title;
+  };
 
-  const panel = getProgressPanel();
-  if (panel) panel.classList.remove('hidden');
-
-  const titleEl = getProgressTitle();
-  if (titleEl && title) titleEl.textContent = title;
-  activeTvSearchCancelUrl = cancelUrl;
-  const cancelButton = document.getElementById('search-progress-cancel');
-  if (cancelButton && cancelUrl) cancelButton.classList.remove('hidden');
-
-  openSearchStream(streamUrl, onComplete, onError, (data, finish) => {
+  const handleMessage = (data, finish) => {
     const bar = getProgressBar();
     const status = getProgressStatus();
 
@@ -357,6 +437,17 @@ export function startTvSearchProgress(streamUrl, title, onComplete, onError, can
           break;
       }
     }
+  };
+
+  return enqueueSearch({
+    key: options.key || null,
+    url: streamUrl,
+    title,
+    cancelUrl,
+    prepare,
+    handleMessage,
+    onComplete,
+    onError,
   });
 }
 
@@ -398,8 +489,10 @@ export function updateRequestRow(requestId, result) {
 }
 
 Object.assign(window, {
+  getSearchState,
+  isSearchPending,
   closeSearchProgress,
-  cancelActiveTvSearch,
+  cancelActiveSearch,
   startSearchProgress,
   startBulkSearchProgress,
   startTvSearchProgress,

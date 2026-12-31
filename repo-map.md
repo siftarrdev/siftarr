@@ -143,7 +143,7 @@ HTTP route layer.
 - `dashboard.py` — main dashboard page routes; `GET /api/downloads` (unfinished) and `GET /api/torrents/completed` (live completed) both return qBittorrent torrents grouped by owning Siftarr request with per-group totals, lifecycle actions limited to matched Siftarr rows
 - `dashboard_api.py` — dashboard JSON endpoints for details/search/history data, including validated detail-release filter/sort query controls
 - `dashboard_actions.py` — dashboard-triggered actions and mutations, including per-release staging, direct approval, and manual candidate rejection, and the manual "Mark available in Seerr" action (`POST /requests/{id}/seerr-mark-available`)
-- `search_sse.py` — SSE streaming endpoints for live search progress and post-commit `results_updated` notifications; `/requests/{id}/search/stream` supports TV `search_mode=new|full`, and TV season-pack, multi-season, and episode scope streams back the targeted dashboard searches
+- `search_sse.py` — SSE streaming endpoints for live search progress and post-commit `results_updated` notifications; `/requests/{id}/search/stream` supports TV `search_mode=new|full`, and TV season-pack, multi-season, and episode scope streams back the targeted dashboard searches; every stream sends a heartbeat every 15 s, and targeted TV searches are cancelled when the client disconnects
 - `rules.py` — rule management UI/API, including unified rule listing, multi-title testing, modal create/edit actions, export, import preview/apply flows that merge explicit keep selections from existing and imported rules, and the Rules-area staging decision-log page for rule tuning
 - `settings.py` — settings UI (connection test/save/reset, scheduler interval save/reset, staging toggle, Plex rescan, Overseerr sync, cache/reseed actions, SSE progress streams, API key management, Plex SSO status, non-secret settings backup preview/restore, qBit mover enable/paths/retention settings and manual trigger, and Settings-hosted background job status/manual triggers); Overseerr reconciliation keys imports by request ID so repeat requests and cross-provider media-ID collisions remain distinct, uses SettingsStore for DB-backed persistence, and keeps the SSO-managed Plex token out of connection saves/resets/backups
 - `stats.py` — protected Stats page and JSON data endpoint for all-time, preset, and custom date ranges, including chart-ready time-series payloads
@@ -176,8 +176,8 @@ Business logic and integrations, organized into thematic subpackages:
 - `dashboard_service.py` — dashboard DTOs and response serializers only (load/assembly logic in sub-services)
 - `detail_service.py` — request detail loading (releases, timeline, TV enrichment integration) plus stored-release title/resolution filtering, sorting, pagination counts, and applied-control metadata
 - `tv_details_service.py` — TV details and sync metadata helpers
-- `tv_enrichment_service.py` — TV season/episode enrichment (season data, coverage-based release grouping)
-- `search_service.py` — ad hoc release evaluation/selection, request search orchestration, and committed ad-hoc TV result update notifications
+- `tv_enrichment_service.py` — TV season/episode enrichment (season data, coverage-based release grouping, staged/downloading overlays, latest episode search)
+- `search_service.py` — ad hoc release evaluation/selection, request search orchestration, single-episode search history, and committed ad-hoc TV result update notifications
 - `torrent_grouping.py` — tiered qBit-to-request matching (hash → staged name → other staged statuses → parsed release title), row serialization, and request-grouped payload building for the Torrent Status APIs (live qBit view only, no persisted history)
 
 **`decisions/`** — Rule engine and decision pipeline

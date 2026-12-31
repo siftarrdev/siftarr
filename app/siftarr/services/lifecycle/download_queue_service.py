@@ -7,7 +7,6 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.siftarr.models.activity_log import EventType
 from app.siftarr.models.request import (
@@ -17,15 +16,10 @@ from app.siftarr.models.request import (
     RequestStatus,
     is_mutable_request_status,
 )
-from app.siftarr.models.season import Season
 from app.siftarr.models.staged_torrent import StagedTorrent
 from app.siftarr.services.integrations.qbittorrent_service import QbittorrentService
 from app.siftarr.services.lifecycle.activity_log_service import ActivityLogService
-from app.siftarr.services.lifecycle.episode_derive import (
-    derive_request_status_from_episodes,
-    derive_season_status,
-)
-from app.siftarr.services.releases.release_parser import cached_parse_release_coverage
+from app.siftarr.services.lifecycle.lifecycle_service import LifecycleService
 from app.siftarr.services.utils.torrent_identity import parse_magnet_info_hash
 
 
@@ -41,17 +35,6 @@ class _HashResolutionResult:
     success: bool
     qbit_hash: str | None = None
     message: str | None = None
-
-
-def _covered_episode(ep, coverage) -> bool:
-    season_number = ep.season.season_number
-    if coverage.is_complete_series:
-        return True
-    if coverage.episode_number is not None:
-        return (
-            season_number == coverage.season_number and ep.episode_number == coverage.episode_number
-        )
-    return season_number in coverage.season_numbers
 
 
 class DownloadQueueService:
@@ -79,7 +62,9 @@ class DownloadQueueService:
 
         if request is not None:
             if request.media_type == MediaType.TV:
-                self._reset_tv_covered_episodes(request, torrent.title)
+                await LifecycleService(self.db).release_episodes(
+                    request.id, [torrent.title], statuses=RESETTABLE_EPISODE_DOWNLOAD_STATUSES
+                )
             elif is_mutable_request_status(request.status):
                 request.status = RequestStatus.PENDING
 
@@ -120,19 +105,5 @@ class DownloadQueueService:
     async def _load_request(self, request_id: int | None) -> Request | None:
         if request_id is None:
             return None
-        result = await self.db.execute(
-            select(Request)
-            .where(Request.id == request_id)
-            .options(selectinload(Request.seasons).selectinload(Season.episodes))
-        )
+        result = await self.db.execute(select(Request).where(Request.id == request_id))
         return result.scalar_one_or_none()
-
-    def _reset_tv_covered_episodes(self, request: Request, title: str) -> None:
-        coverage = cached_parse_release_coverage(title)
-        all_episodes = [ep for season in request.seasons for ep in season.episodes]
-        for ep in all_episodes:
-            if ep.status in RESETTABLE_EPISODE_DOWNLOAD_STATUSES and _covered_episode(ep, coverage):
-                ep.status = RequestStatus.PENDING
-        for season in request.seasons:
-            season.status = derive_season_status(list(season.episodes))
-        request.status = derive_request_status_from_episodes(all_episodes)

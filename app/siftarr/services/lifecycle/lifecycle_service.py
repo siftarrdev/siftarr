@@ -15,12 +15,24 @@ from app.siftarr.models.request import (
     RequestStatus,
 )
 from app.siftarr.models.season import Season
+from app.siftarr.models.staged_torrent import (
+    ACTIVE_STAGED_STATUSES,
+    STAGED_STATUS_STAGED,
+    StagedTorrent,
+)
 from app.siftarr.services.lifecycle.activity_log_service import ActivityLogService
 from app.siftarr.services.lifecycle.episode_derive import (
+    apply_synced_request_status,
+    derive_episode_status,
     derive_request_status_from_episodes,
     derive_season_status,
 )
-from app.siftarr.services.releases.release_parser import cached_parse_release_coverage
+from app.siftarr.services.releases.release_parser import (
+    aired_after,
+    cached_parse_release_coverage,
+    named_episode_numbers,
+    title_covers_episode,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +105,70 @@ class LifecycleService:
         covered_seasons = set(coverage.season_numbers)
         scoped = [ep for ep in episodes if season_number_by_id.get(ep.season_id) in covered_seasons]
         if coverage.episode_number is not None:
-            scoped = [ep for ep in scoped if ep.episode_number == coverage.episode_number]
+            numbers = named_episode_numbers(coverage_title)
+            scoped = [ep for ep in scoped if ep.episode_number in numbers]
         return scoped
+
+    async def release_episodes(
+        self,
+        request_id: int,
+        ended_titles: list[str],
+        *,
+        statuses: tuple[RequestStatus, ...] = (RequestStatus.STAGED,),
+    ) -> None:
+        """Release the episodes of torrents that ended, without committing.
+
+        Mark the ended torrents discarded or delete them before this call. An
+        episode that another staged or approved torrent covers follows that
+        torrent. The others return to pending or unreleased by air date.
+        """
+        await self.db.flush()
+        result = await self.db.execute(
+            select(Request)
+            .options(selectinload(Request.seasons).selectinload(Season.episodes))
+            .where(Request.id == request_id)
+        )
+        request = result.scalar_one_or_none()
+        if request is None or request.media_type != MediaType.TV:
+            return
+
+        torrents = await self.db.execute(
+            select(StagedTorrent.status, StagedTorrent.title, StagedTorrent.created_at).where(
+                StagedTorrent.request_id == request_id,
+                StagedTorrent.status.in_(ACTIVE_STAGED_STATUSES),
+            )
+        )
+        active = torrents.all()
+        all_episodes: list[Episode] = []
+        for season in request.seasons:
+            number = season.season_number
+            for episode in season.episodes:
+                all_episodes.append(episode)
+                if episode.status not in statuses or not any(
+                    title_covers_episode(title, number, episode.episode_number)
+                    for title in ended_titles
+                ):
+                    continue
+                holders = {
+                    torrent.status
+                    for torrent in active
+                    if title_covers_episode(torrent.title, number, episode.episode_number)
+                    and (
+                        episode.episode_number in named_episode_numbers(torrent.title)
+                        or not aired_after(episode.air_date, torrent.created_at.date())
+                    )
+                }
+                if STAGED_STATUS_STAGED in holders:
+                    episode.status = RequestStatus.STAGED
+                elif holders:
+                    episode.status = RequestStatus.DOWNLOADING
+                else:
+                    episode.status = derive_episode_status(
+                        is_on_plex=False, air_date=episode.air_date
+                    )
+            season.status = derive_season_status(list(season.episodes))
+        apply_synced_request_status(request, all_episodes)
+        request.updated_at = datetime.now(UTC)
 
     async def transition(
         self,
