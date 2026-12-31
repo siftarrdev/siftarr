@@ -273,7 +273,7 @@ async def test_stream_search_request_handles_exception(mock_db, monkeypatch):
     body = "".join(chunks)
 
     assert '"phase": "error"' in body
-    assert '"message": "Prowlarr down"' in body
+    assert '"message": "Search failed: Prowlarr down"' in body
 
 
 @pytest.mark.asyncio

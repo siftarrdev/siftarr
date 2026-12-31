@@ -611,7 +611,9 @@ function renderSeasonPacksDrawer(requestId, season, seasonPacks, stagedPacks) {
     seasonNumber +
     '">' +
     renderStagedPackRows(orphanStaged) +
-    (seasonPacks.length || !orphanStaged.length ? renderSeasonPackRows(seasonPacks, requestId, season) : '') +
+    (seasonPacks.length || (!orphanStaged.length && !searchFailed('season:' + requestId + ':' + seasonNumber))
+      ? renderSeasonPackRows(seasonPacks, requestId, season)
+      : '') +
     '</div>' +
     '</details>'
   );
@@ -648,7 +650,9 @@ function renderSeasonPackGroup(requestId, season, seasonPacks, stagedPacks) {
     seasonNumber +
     '">' +
     renderStagedPackRows(orphanStaged) +
-    (seasonPacks.length || !orphanStaged.length ? renderSeasonPackRows(seasonPacks, requestId, season) : '') +
+    (seasonPacks.length || (!orphanStaged.length && !searchFailed('season:' + requestId + ':' + seasonNumber))
+      ? renderSeasonPackRows(seasonPacks, requestId, season)
+      : '') +
     '</div>' +
     '</div>'
   );
@@ -679,7 +683,7 @@ function renderMultiSeasonPackGroup(requestId, multiSeasonReleases, stagedPacks)
           return renderPackRow(r, requestId, null);
         })
         .join('')
-    : orphanStaged.length
+    : orphanStaged.length || searchFailed('multi:' + requestId)
       ? ''
       : '<div class="text-gray-500 text-sm py-2">No cached multi-season pack results yet. Search to fetch fresh results from your indexers.</div>';
   return (
@@ -830,12 +834,22 @@ function seasonCountsText(requestId, season) {
     .map((key) => counts[key] + ' ' + EPISODE_STATUS[key][0].toLowerCase())
     .join(', ');
 }
+function searchFailed(key) {
+  return getSearchState(key)?.state === 'failed';
+}
 function renderSearchStateContent(key) {
   const search = getSearchState(key);
   if (!search) return '';
   if (search.state === 'running') return renderSearchLoadingState('Searching...');
   if (search.state === 'queued') {
     return '<div class="py-2 text-sm text-purple-300" role="status">Queued. Starts after the current search.</div>';
+  }
+  if (search.state === 'partial') {
+    return (
+      '<div class="py-2 text-sm text-amber-300" role="alert">Search incomplete: ' +
+      escapeHtml(search.message) +
+      '</div>'
+    );
   }
   return '<div class="py-2 text-sm text-red-400" role="alert">Search failed: ' + escapeHtml(search.message) + '</div>';
 }
@@ -1321,13 +1335,16 @@ export function renderSeasonAccordion(data) {
           const isStaged = ep.status === 'staged';
           const isComplete = isEpisodeComplete(ep);
           const isOpen = !isComplete && (episodeReleases.length > 0 || isStaged);
+          const noCachedHtml = searchFailed(searchKey)
+            ? ''
+            : '<div class="text-gray-500 text-sm py-2">No cached episode results yet. Search for new checks missing aired episodes; Full search refreshes all aired episode results.</div>';
           const cachedEpisodeRowsHtml = episodeReleases.length
             ? episodeReleases
                 .map(function (r) {
                   return renderReleaseCard(r, requestId, { bucket: true });
                 })
                 .join('')
-            : '<div class="text-gray-500 text-sm py-2">No cached episode results yet. Search for new checks missing aired episodes; Full search refreshes all aired episode results.</div>';
+            : noCachedHtml;
           const stagedTorrent = isStaged
             ? stagedTorrentForEpisode(data.active_staged_torrents, season.season_number, ep.episode_number)
             : null;
@@ -1507,6 +1524,7 @@ export function renderSeasonAccordion(data) {
     renderPanelAttrs(requestId, 'complete_series', scope) +
     '>' +
     completeSeriesHelperRow +
+    renderSearchStateLine('multi:' + requestId) +
     renderStagedPackRows(stagedPacksMissingFromRows(stagedCompleteSeries, completeSeriesReleases)) +
     (completeSeriesReleases.length
       ? '<ul class="divide-y divide-gray-700/40 rounded-xl border border-gray-700/60 bg-surface-850">' +
@@ -1516,7 +1534,9 @@ export function renderSeasonAccordion(data) {
           })
           .join('') +
         '</ul>'
-      : '<div class="text-gray-500 text-sm py-2">No complete-series results yet. Search complete series to fetch fresh results from your indexers.</div>') +
+      : searchFailed('multi:' + requestId)
+        ? ''
+        : '<div class="text-gray-500 text-sm py-2">No complete-series results yet. Search complete series to fetch fresh results from your indexers.</div>') +
     '</div>';
   const stagedSection =
     '<div class="space-y-2"' +
@@ -1562,13 +1582,20 @@ function queueTvSearch(requestId, key, url, title, onResults) {
       url,
       title,
       async function (data) {
-        onResults(data.releases || []);
-        await window.reloadOpenDetailsIfActive?.(requestId);
-        resolve();
+        try {
+          if (!data.warning || data.releases?.length) onResults(data.releases || []);
+          await window.reloadOpenDetailsIfActive?.(requestId);
+        } finally {
+          resolve('complete');
+        }
       },
       async function (data) {
-        if (data?.phase !== 'cancelled') await window.reloadOpenDetailsIfActive?.(requestId);
-        resolve();
+        const outcome = data?.phase === 'cancelled' ? 'cancelled' : 'error';
+        try {
+          if (outcome === 'error') await window.reloadOpenDetailsIfActive?.(requestId);
+        } finally {
+          resolve(outcome);
+        }
       },
       null,
       { key },
@@ -1627,7 +1654,7 @@ export async function searchAllSeasonPacks(requestId, btn = null) {
   }
   try {
     for (var i = 0; i < seasons.length; i++) {
-      await searchSeasonPacks(requestId, seasons[i].season_number);
+      if ((await searchSeasonPacks(requestId, seasons[i].season_number)) === 'cancelled') return;
     }
     await searchMultiSeasonPacks(requestId);
   } finally {

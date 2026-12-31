@@ -200,6 +200,12 @@ export function syncSearchButtons() {
   const requestId = dashboardState.currentRequestId;
   const search = window.getSearchState?.('request:' + requestId);
   const busy = search?.state === 'running' || search?.state === 'queued';
+  const notice = document.getElementById('request-details-search-error');
+  if (notice) {
+    const label = { failed: 'Search failed: ', partial: 'Search incomplete: ' }[search?.state];
+    notice.textContent = label ? label + search.message : '';
+    notice.classList.toggle('hidden', !label);
+  }
   ['request-details-search-btn', 'request-details-tv-search-btn', 'request-details-tv-full-search-btn'].forEach(
     (id) => {
       const button = document.getElementById(id);
@@ -454,8 +460,11 @@ export async function openRequestDetails(requestId, explicitIndex = null, option
         }
       } else {
         if (cacheIndicator) cacheIndicator.classList.add('hidden');
+        // A failed search is reported above the list; do not suggest it found nothing.
         releases.innerHTML =
-          '<div class="text-gray-500 text-sm">No cached search results yet. Use Refresh Search to search indexers.</div>';
+          window.getSearchState?.('request:' + requestId)?.state === 'failed'
+            ? ''
+            : '<div class="text-gray-500 text-sm">No cached search results yet. Use Refresh Search to search indexers.</div>';
       }
     }
     releases.dataset.requestId = String(requestId);
@@ -826,6 +835,7 @@ export async function searchRequestFromDetails() {
   const requestId = dashboardState.currentRequestId;
   if (!requestId) return;
   const detailsTitle = document.getElementById('request-details-title')?.textContent?.trim();
+  if (window.isSearchPending?.('request:' + requestId)) return;
   const releasesContainer = document.getElementById('request-details-releases');
   if (releasesContainer) {
     releasesContainer.innerHTML = window.renderMovieSearchLoadingState();
@@ -834,16 +844,17 @@ export async function searchRequestFromDetails() {
   if (cacheInd) {
     cacheInd.classList.add('hidden');
   }
-  window.startSearchProgress(
-    requestId,
-    detailsTitle,
-    async function () {
+  const onSettled = async function () {
+    try {
       await reloadOpenDetailsIfActive(requestId);
-    },
-    async function () {
-      await reloadOpenDetailsIfActive(requestId);
-    },
-  );
+    } finally {
+      // A failed reload keeps the old content, which may still be the spinner.
+      if (dashboardState.currentRequestId === requestId) {
+        releasesContainer?.querySelector('.dashboard-details-search-loading')?.remove();
+      }
+    }
+  };
+  window.startSearchProgress(requestId, detailsTitle, onSettled, onSettled);
 }
 
 function renderTimeline(timelineData, options = {}) {

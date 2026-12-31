@@ -2,11 +2,12 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.siftarr import database
@@ -27,6 +28,65 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/requests", tags=["search-sse"])
 
 _tv_search_cancel_events: dict[int, asyncio.Event] = {}
+
+# The dashboard gives up on a stream after 60 s without an event.
+HEARTBEAT_SECONDS = 15.0
+
+# Strong references: a search may outlive the stream that started it.
+_search_tasks: set[asyncio.Task] = set()
+
+
+def _start_search(coroutine) -> asyncio.Task:
+    task = asyncio.create_task(coroutine)
+    _search_tasks.add(task)
+    task.add_done_callback(_search_tasks.discard)
+    return task
+
+
+async def _with_heartbeats(events: AsyncGenerator[str]) -> AsyncIterator[str]:
+    """Add a ``data:`` heartbeat whenever ``events`` is quiet.
+
+    SSE comments never reach ``onmessage``, so the heartbeat is a real event.
+    """
+    pending: asyncio.Future[str] | None = None
+    try:
+        while True:
+            pending = pending or asyncio.ensure_future(anext(events))
+            done, _ = await asyncio.wait({pending}, timeout=HEARTBEAT_SECONDS)
+            if not done:
+                yield serialize_sse(build_sse_progress("heartbeat"))
+                continue
+            finished, pending = pending, None
+            try:
+                event = finished.result()
+            except StopAsyncIteration:
+                return
+            yield event
+    finally:
+        # Client disconnect: cancelling the pending step, or closing the idle
+        # generator, runs its cleanup.
+        if pending is not None:
+            pending.cancel()
+        else:
+            await events.aclose()
+
+
+async def _progress_until_done(task: asyncio.Task, queue: asyncio.Queue[dict]):
+    """Yield queued progress events while ``task`` runs."""
+    while not task.done() or not queue.empty():
+        try:
+            yield serialize_sse(await asyncio.wait_for(queue.get(), timeout=0.1))
+        except TimeoutError:
+            continue
+
+
+def _failure_message(result: dict) -> str | None:
+    """Return why a request search failed, or ``None`` when it ran."""
+    if result.get("search_failed"):
+        return f"Search failed: {result['search_failed']}"
+    if result.get("status") in {"error", "failed"}:
+        return f"Search failed: {result.get('message') or 'unknown error'}"
+    return None
 
 
 async def _new_detached_session() -> AsyncSession:
@@ -91,6 +151,8 @@ async def _run_bulk_search_detached(
     search_all_pending: bool = False,
     fallback_db: AsyncSession | None = None,
     fallback_request_items: list[tuple[int | None, RequestModel | None]] | None = None,
+    on_result: Callable[[dict], Awaitable[None]] | None = None,
+    stop_check: Callable[[], bool] | None = None,
 ) -> list[dict]:
     if database.async_session_maker is None and fallback_db is not None:
         return await _run_bulk_search_with_session(
@@ -99,11 +161,18 @@ async def _run_bulk_search_detached(
             search_all_pending=search_all_pending,
             commit_each=False,
             request_items=fallback_request_items,
+            on_result=on_result,
+            stop_check=stop_check,
         )
 
     async with await _new_detached_session() as db:
         return await _run_bulk_search_with_session(
-            request_ids, db, search_all_pending=search_all_pending, commit_each=True
+            request_ids,
+            db,
+            search_all_pending=search_all_pending,
+            commit_each=True,
+            on_result=on_result,
+            stop_check=stop_check,
         )
 
 
@@ -114,6 +183,8 @@ async def _run_bulk_search_with_session(
     search_all_pending: bool = False,
     commit_each: bool = True,
     request_items: list[tuple[int | None, RequestModel | None]] | None = None,
+    on_result: Callable[[dict], Awaitable[None]] | None = None,
+    stop_check: Callable[[], bool] | None = None,
 ) -> list[dict]:
     if request_items is not None:
         pass
@@ -126,9 +197,16 @@ async def _run_bulk_search_with_session(
         request_items = [(req_id, None) for req_id in request_ids]
 
     results: list[dict] = []
-    for req_id, loaded_request in request_items:
+    # A rollback expires every loaded row, so read ids and titles up front.
+    labels = [(r.id, r.title) if r else (req_id, None) for req_id, r in request_items]
+    for (req_id, loaded_request), (label_id, title) in zip(request_items, labels, strict=True):
+        if stop_check is not None and stop_check():
+            break
         try:
+            if loaded_request is not None:
+                await _refresh_if_expired(db, loaded_request)
             request = loaded_request or await load_request_or_404(db, req_id or 0)
+            label_id, title = request.id, request.title
             service = SearchService(db)
             result = await service.process_request_search(request)
             if commit_each:
@@ -136,17 +214,19 @@ async def _run_bulk_search_with_session(
         except Exception as exc:
             logger.exception("Detached bulk search failed for request_id=%s", req_id)
             result = {"status": "failed", "message": str(exc)}
-            request = loaded_request
             if commit_each:
                 await db.rollback()
-        results.append(
-            {
-                "request_id": request.id if request else req_id,
-                "title": request.title if request else None,
-                **result,
-            }
-        )
+        results.append({"request_id": label_id, "title": title, **result})
+        if on_result is not None:
+            await on_result(results[-1])
     return results
+
+
+async def _refresh_if_expired(db: AsyncSession, request: RequestModel) -> None:
+    """Reload a row that an earlier rollback expired."""
+    state = inspect(request, raiseerr=False)
+    if state is not None and state.expired_attributes:
+        await db.refresh(request)
 
 
 def _tv_search_mode_label(search_mode: str) -> str:
@@ -168,7 +248,7 @@ async def _search_request_generator(request_id: int, db: AsyncSession, *, search
             await progress_queue.put(payload)
 
         is_tv = request.media_type == MediaType.TV
-        search_task = asyncio.create_task(
+        search_task = _start_search(
             _run_request_search_detached(
                 request_id,
                 db,
@@ -185,14 +265,8 @@ async def _search_request_generator(request_id: int, db: AsyncSession, *, search
                 request_id,
                 request.title,
             )
-            while not search_task.done():
-                try:
-                    payload = await asyncio.wait_for(progress_queue.get(), timeout=0.1)
-                except TimeoutError:
-                    continue
-                yield serialize_sse(payload)
-            while not progress_queue.empty():
-                yield serialize_sse(progress_queue.get_nowait())
+            async for event in _progress_until_done(search_task, progress_queue):
+                yield event
 
             result = await asyncio.shield(search_task)
             complete_message = (
@@ -210,10 +284,19 @@ async def _search_request_generator(request_id: int, db: AsyncSession, *, search
                 request.title,
                 result.get("status"),
             )
+            failure = None if result.get("cancelled") else _failure_message(result)
+            if failure:
+                yield serialize_sse(
+                    build_sse_progress("error", percent=100, message=failure, result=result)
+                )
+                return
+            if result.get("warning"):
+                complete_message = f"Results are incomplete. {result['warning']}"
             yield serialize_sse(
                 build_sse_progress(
                     "complete",
                     percent=100,
+                    warning=result.get("warning"),
                     message=complete_message,
                     result=result,
                     reload_details=True,
@@ -245,6 +328,12 @@ async def _search_request_generator(request_id: int, db: AsyncSession, *, search
         )
 
         result = await asyncio.shield(search_task)
+        failure = _failure_message(result)
+        if failure:
+            yield serialize_sse(
+                build_sse_progress("error", percent=100, message=failure, result=result)
+            )
+            return
         yield serialize_sse(
             build_sse_progress(
                 "complete",
@@ -259,7 +348,7 @@ async def _search_request_generator(request_id: int, db: AsyncSession, *, search
             build_sse_progress(
                 "error",
                 percent=100,
-                message=str(exc),
+                message=f"Search failed: {str(exc) or type(exc).__name__}",
             )
         )
     finally:
@@ -278,6 +367,7 @@ async def _search_request_generator(request_id: int, db: AsyncSession, *, search
 async def _bulk_search_generator(
     request_ids: list[int], db: AsyncSession, *, search_all_pending: bool = False
 ):
+    stopped = asyncio.Event()  # Set on disconnect: start no further searches.
     try:
         if search_all_pending is True:
             requests = await _load_all_pending_search_requests(db)
@@ -290,14 +380,22 @@ async def _bulk_search_generator(
             ]
 
         total = len(request_items)
-        search_task = asyncio.create_task(
-            _run_bulk_search_detached(
-                request_ids,
-                search_all_pending=search_all_pending,
-                fallback_db=db,
-                fallback_request_items=request_items,
+        progress_queue: asyncio.Queue[dict] = asyncio.Queue()
+        finished = 0
+
+        async def on_result(result: dict) -> None:
+            nonlocal finished
+            finished += 1
+            await progress_queue.put(
+                build_sse_progress(
+                    "searching",
+                    percent=int(5 + finished / total * 90),
+                    current=finished,
+                    total=total,
+                    title=result.get("title"),
+                )
             )
-        )
+
         yield serialize_sse(
             build_sse_progress(
                 "starting",
@@ -305,23 +403,41 @@ async def _bulk_search_generator(
                 total=total,
             )
         )
-        for index, (_req_id, loaded_request) in enumerate(request_items):
-            percent = int(5 + ((index + 1) / total) * 90) if total else 5
+        search_task = _start_search(
+            _run_bulk_search_detached(
+                request_ids,
+                search_all_pending=search_all_pending,
+                fallback_db=db,
+                fallback_request_items=request_items,
+                on_result=on_result,
+                stop_check=stopped.is_set,
+            )
+        )
+        async for event in _progress_until_done(search_task, progress_queue):
+            yield event
+        results = await asyncio.shield(search_task)
+        failures = [message for result in results if (message := _failure_message(result))]
+        if results and len(failures) == len(results):
             yield serialize_sse(
                 build_sse_progress(
-                    "searching",
-                    percent=percent,
-                    current=index + 1,
-                    total=total,
-                    title=loaded_request.title if loaded_request else None,
+                    "error",
+                    percent=100,
+                    message=f"All {len(results)} searches failed. {failures[0]}",
+                    results=results,
                 )
             )
-        results = await asyncio.shield(search_task)
+            return
+        warning = (
+            f"{len(failures)} of {len(results)} searches failed. {failures[0]}"
+            if failures
+            else None
+        )
         yield serialize_sse(
             build_sse_progress(
                 "complete",
                 percent=100,
                 results=results,
+                warning=warning,
             )
         )
     except Exception as exc:
@@ -333,6 +449,8 @@ async def _bulk_search_generator(
                 message=str(exc),
             )
         )
+    finally:
+        stopped.set()
 
 
 async def _tv_targeted_search_generator(
@@ -347,29 +465,44 @@ async def _tv_targeted_search_generator(
 ):
     """Stream a targeted TV search (season pack, multi-season, or single episode).
 
-    ``error_log`` is ``(format, *args)`` for the failure log message.
+    ``error_log`` is ``(format, *args)`` for the failure log message. The search
+    is cancelled when the client disconnects.
     """
-    try:
-        progress_queue: asyncio.Queue[dict] = asyncio.Queue()
+    progress_queue: asyncio.Queue[dict] = asyncio.Queue()
 
-        async def progress_callback(payload: dict) -> None:
-            await progress_queue.put(payload)
-
-        yield serialize_sse(build_sse_progress("starting", percent=5))
+    async def run_search() -> dict[str, object]:
+        # The task owns the session, so cancellation cleans up inside the task.
         async with _stream_session(db) as session:
             request = await load_request_or_404(session, request_id)
             validate_tv_request(request)
-            yield serialize_sse(build_sse_progress("searching", percent=50))
-            service = SearchService(session)
-            data = await search(service, request, progress_callback)
-            serialized = serialize_tv_search_response(data)
-        while not progress_queue.empty():
-            yield serialize_sse(progress_queue.get_nowait())
+            data = await search(SearchService(session), request, progress_queue.put)
+            return serialize_tv_search_response(data)
+
+    search_task: asyncio.Task | None = None
+    try:
+        yield serialize_sse(build_sse_progress("starting", percent=5))
+        search_task = _start_search(run_search())
+        yield serialize_sse(
+            build_sse_progress("searching", percent=10, message="Querying indexers…")
+        )
+        async for event in _progress_until_done(search_task, progress_queue):
+            yield event
+        serialized = await search_task
+        if serialized.get("error"):
+            yield serialize_sse(
+                build_sse_progress(
+                    "error", percent=100, message=f"Search failed: {serialized['error']}"
+                )
+            )
+            return
         extra: dict[str, Any] = (
             {"known_total_seasons": serialized.get("known_total_seasons")}
             if include_known_total_seasons
             else {}
         )
+        if serialized.get("warning"):
+            extra["warning"] = serialized["warning"]
+            extra["message"] = f"Results are incomplete. {serialized['warning']}"
         yield serialize_sse(
             build_sse_progress(
                 "complete",
@@ -385,9 +518,12 @@ async def _tv_targeted_search_generator(
             build_sse_progress(
                 "error",
                 percent=100,
-                message=str(exc),
+                message=f"Search failed: {str(exc) or type(exc).__name__}",
             )
         )
+    finally:
+        if search_task is not None and not search_task.done():
+            search_task.cancel()
 
 
 def _tv_season_pack_generator(request_id: int, season_number: int, db: AsyncSession):
@@ -448,7 +584,9 @@ async def stream_bulk_search(
     db: AsyncSession = Depends(get_db),
 ):
     return sse_response(
-        _bulk_search_generator(request_ids, db, search_all_pending=search_all_pending),
+        _with_heartbeats(
+            _bulk_search_generator(request_ids, db, search_all_pending=search_all_pending)
+        ),
     )
 
 
@@ -462,7 +600,7 @@ async def stream_search_request(
     if search_mode not in {"new", "full"}:
         raise HTTPException(status_code=422, detail="search_mode must be 'new' or 'full'")
     return sse_response(
-        _search_request_generator(request_id, db, search_mode=search_mode),
+        _with_heartbeats(_search_request_generator(request_id, db, search_mode=search_mode)),
     )
 
 
@@ -484,7 +622,7 @@ async def stream_tv_season_pack_search(
 ):
     """Stream a targeted TV search; whole-request searches use /{id}/search/stream."""
     return sse_response(
-        _tv_season_pack_generator(request_id, season_number, db),
+        _with_heartbeats(_tv_season_pack_generator(request_id, season_number, db)),
     )
 
 
@@ -495,7 +633,7 @@ async def stream_tv_multi_season_search(
 ):
     """Stream a targeted TV search; whole-request searches use /{id}/search/stream."""
     return sse_response(
-        _tv_multi_season_generator(request_id, db),
+        _with_heartbeats(_tv_multi_season_generator(request_id, db)),
     )
 
 
@@ -508,5 +646,5 @@ async def stream_tv_episode_search(
 ):
     """Stream a targeted TV search; whole-request searches use /{id}/search/stream."""
     return sse_response(
-        _tv_episode_generator(request_id, season_number, episode_number, db),
+        _with_heartbeats(_tv_episode_generator(request_id, season_number, episode_number, db)),
     )

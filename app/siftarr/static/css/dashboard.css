@@ -228,20 +228,64 @@ body.details-modal-open {
         max-height: 25dvh;
         overflow-y: auto;
     }
-    /* Keep progress and toasts clear of the bottom bar and bulk actions. */
-    body.details-modal-open #search-progress-panel {
-        top: calc(4rem + env(safe-area-inset-top));
-        bottom: auto;
-        left: 1rem;
-        right: 1rem;
+    /* Progress is one slim row in its own strip at the bottom of the screen. */
+    #search-progress-panel:not(.hidden) {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        align-content: center;
+        align-items: center;
+        column-gap: 0.5rem;
+        left: 0.5rem;
+        right: 0.5rem;
+        bottom: env(safe-area-inset-bottom);
         width: auto;
-        padding: 0.75rem;
-        /* Opaque: the modal header behind it made the text hard to read. */
+        height: 3.75rem;
+        padding: 0.25rem 0.5rem 0.25rem 0.75rem;
+        border-radius: 0.75rem;
         background: var(--color-surface-800);
     }
-    body.details-modal-open #search-progress-subtitle,
-    body.details-modal-open #search-progress-active-wrap {
+    #search-progress-header {
+        grid-area: 1 / 1;
+        margin: 0;
+    }
+    #search-progress-header button,
+    #search-progress-subtitle,
+    #search-progress-active-wrap {
         display: none;
+    }
+    #search-progress-title,
+    #search-progress-status {
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        font-size: 0.75rem;
+        line-height: 1rem;
+    }
+    #search-progress-status {
+        grid-area: 2 / 1 / 3 / 3;
+    }
+    #search-progress-track {
+        grid-area: 3 / 1 / 4 / 3;
+        margin: 0.25rem 0 0;
+    }
+    #search-progress-track div {
+        height: 0.25rem;
+    }
+    #search-progress-queue {
+        grid-area: 1 / 2;
+        margin: 0;
+    }
+    #search-progress-cancel {
+        grid-area: 1 / 3 / 4 / 4;
+        margin: 0;
+    }
+    /* Make room for the strip so it covers no controls. */
+    body:has(#search-progress-panel:not(.hidden)) {
+        padding-bottom: calc(4rem + env(safe-area-inset-bottom));
+    }
+    body:has(#search-progress-panel:not(.hidden)) #request-details-modal > #request-details-panel {
+        bottom: calc(4rem + env(safe-area-inset-bottom));
+        height: auto;
     }
     body.details-modal-open #toast-container {
         top: calc(0.75rem + env(safe-area-inset-top));
@@ -252,10 +296,4 @@ body.details-modal-open {
 
 [data-season-pack-results]:empty {
     display: none;
-}
-@media (max-width: 1023px) {
-    body.details-modal-open #search-progress-panel > div:first-child {
-        align-items: center;
-        margin-bottom: 0.25rem;
-    }
 }

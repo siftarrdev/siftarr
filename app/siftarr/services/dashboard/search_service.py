@@ -122,6 +122,8 @@ class SearchService:
             request_id=request.id,
             details={"title": request.title, "media_type": request.media_type.value},
         )
+        # Release the write lock before the network calls below.
+        await self.db.commit()
 
         runtime_settings = get_settings()
 
@@ -221,6 +223,7 @@ class SearchService:
         return TVSearchData(
             releases=finalize_releases(releases, sort_key=season_pack_release_sort_key),
             scope=scope,
+            warning=getattr(result, "warning", None),
         )
 
     async def search_multi_season_packs(
@@ -242,13 +245,26 @@ class SearchService:
         season_numbers = await self._requested_season_numbers(request)
         if not season_numbers and known_total_seasons:
             season_numbers = list(range(1, known_total_seasons + 1))
-        results = [
-            await self._search_tv_season_sweep(request, season_number=season)
-            for season in season_numbers
-        ]
+        total_queries = len(season_numbers) + 1
+        results: list[Any] = []
+
+        async def report(label: str) -> None:
+            if progress_callback is not None:
+                await progress_callback(
+                    {
+                        "phase": "pack_query_done",
+                        "percent": 10 + int(len(results) / total_queries * 80),
+                        "message": f"{label} searched ({len(results)} of {total_queries}).",
+                    }
+                )
+
+        for season in season_numbers:
+            results.append(await self._search_tv_season_sweep(request, season_number=season))
+            await report(f"Season {season}")
         broad_result = await self._search_tv_packs_broad(request)
         if broad_result is not None:
             results.append(broad_result)
+            await report("Complete series")
         result = self._combine_tv_results(results)
         if result.error:
             return TVSearchData(
@@ -282,6 +298,7 @@ class SearchService:
             releases=finalize_releases(releases, sort_key=season_pack_release_sort_key),
             known_total_seasons=known_total_seasons,
             scope=scope,
+            warning=getattr(result, "warning", None),
         )
 
     async def search_episode(
@@ -316,10 +333,7 @@ class SearchService:
                 request, run, scope=scope, progress_callback=progress_callback
             )
         except BaseException as exc:  # includes cancellation, which must not leave it running
-            await self.db.rollback()
-            failed_run = await self.db.get(SearchRun, run_id, populate_existing=True)
-            if failed_run is not None and failed_run.status == "running":
-                await history.fail_run(failed_run, str(exc) or type(exc).__name__)
+            await history.abandon_run(run_id, exc)
             raise
 
     async def _run_episode_search(
@@ -378,11 +392,13 @@ class SearchService:
         changed_count: int,
         progress_callback: SearchProgressCallback | None,
     ) -> None:
-        """Commit cache rows before announcing them to detached SSE readers."""
-        if not changed_count:
-            return
+        """Commit cache rows before announcing them to detached SSE readers.
+
+        Commits even with nothing to announce, so that no write transaction stays
+        open across the network calls that follow.
+        """
         await self.db.commit()
-        if progress_callback is not None:
+        if changed_count and progress_callback is not None:
             await progress_callback(
                 {
                     "phase": "results_updated",
@@ -698,11 +714,12 @@ class SearchService:
         first = copy(results[0])
         releases = []
         seen: set[str] = set()
-        errors = []
+        errors: list[str] = []
         total_time = 0
         for result in results:
-            if getattr(result, "error", None) and not getattr(result, "releases", None):
-                errors.append(result.error)
+            error = getattr(result, "error", None) or getattr(result, "warning", None)
+            if error:
+                errors.append(error)
             total_time += getattr(result, "query_time_ms", 0)
             for release in getattr(result, "releases", []):
                 key = (
@@ -716,7 +733,14 @@ class SearchService:
                 releases.append(release)
         first.releases = releases
         first.query_time_ms = total_time
-        first.error = "; ".join(errors) if errors and not releases else None
+        message = (
+            f"{len(errors)} of {len(results)} indexer queries failed: "
+            + "; ".join(dict.fromkeys(errors))
+            if errors
+            else None
+        )
+        first.error = None if releases else message
+        first.warning = message if releases else None
         return first
 
     async def _build_rule_engine(self, *, media_type: str) -> RuleEngine:

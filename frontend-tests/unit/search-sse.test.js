@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  cancelActiveSearch,
   closeSearchProgress,
   getSearchState,
+  setSearchInactivityTimeout,
   startSearchProgress,
   startTvSearchProgress,
 } from '../../frontend-src/dashboard/search_sse.ts';
@@ -25,6 +27,8 @@ describe('dashboard search SSE lifecycle', () => {
 
   afterEach(() => {
     closeSearchProgress();
+    setSearchInactivityTimeout();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -77,5 +81,54 @@ describe('dashboard search SSE lifecycle', () => {
     expect(second).toHaveBeenCalledWith(expect.objectContaining({ phase: 'cancelled' }));
     expect(getSearchState('b')).toBeNull();
     expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  const queueTwo = () => {
+    const first = { done: vi.fn(), failed: vi.fn() };
+    startTvSearchProgress('/a', 'A', first.done, first.failed, null, { key: 'a' });
+    startTvSearchProgress('/b', 'B', vi.fn(), vi.fn(), null, { key: 'b' });
+    return first;
+  };
+
+  it.each([
+    ['cancel', () => cancelActiveSearch(), 'cancelled'],
+    ['server error', (es) => emit(es, { phase: 'error', message: 'Search failed: HTTP 500' }), 'error'],
+    ['lost connection', (es) => es.onerror(), 'error'],
+    ['silence', () => vi.advanceTimersByTime(1000), 'error'],
+  ])('settles once on %s and runs the next search', (_name, end, phase) => {
+    vi.useFakeTimers();
+    setSearchInactivityTimeout(1000);
+    const first = queueTwo();
+    const source = FakeEventSource.instances[0];
+
+    end(source);
+    // Late events and timers must not settle it a second time.
+    source.onerror();
+    emit(source, { phase: 'complete' });
+    vi.advanceTimersByTime(999);
+
+    expect(first.failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ phase }));
+    expect(first.done).not.toHaveBeenCalled();
+    expect(source.close).toHaveBeenCalled();
+    expect(FakeEventSource.instances[1].url).toBe('/b');
+    expect(getSearchState('b').state).toBe('running');
+  });
+
+  it('keeps a search alive while heartbeats arrive, and starts no timer while queued', () => {
+    vi.useFakeTimers();
+    setSearchInactivityTimeout(1000);
+    const first = queueTwo();
+
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(900);
+      emit(FakeEventSource.instances[0], { phase: 'heartbeat' });
+    }
+    expect(first.failed).not.toHaveBeenCalled();
+
+    emit(FakeEventSource.instances[0], { phase: 'complete' });
+    vi.advanceTimersByTime(999);
+    expect(getSearchState('b').state).toBe('running');
+    vi.advanceTimersByTime(1);
+    expect(getSearchState('b').state).toBe('failed');
   });
 });

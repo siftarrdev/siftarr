@@ -599,10 +599,12 @@ class TVDecisionService:
         set below.  This early persistence is intentionally limited to the
         cache rows, whose upsert semantics preserve final deduplication.
         """
-        if not changed_count:
-            return
-        await store_search_results(self.db, request_id, list(evaluations), purge_stale=False)
-        if progress_callback is not None:
+        if changed_count:
+            await store_search_results(self.db, request_id, list(evaluations), purge_stale=False)
+        # Commit even without new rows: no write transaction may stay open
+        # across the searches that follow.
+        await self.db.commit()
+        if changed_count and progress_callback is not None:
             await progress_callback(
                 {
                     "phase": "results_updated",
@@ -617,6 +619,27 @@ class TVDecisionService:
         progress_callback: ProgressCallback | None = None,
         search_mode: str = "new",
         cancellation_check: CancellationCheck | None = None,
+    ) -> dict:
+        """Process a TV request search; see ``_process_request``.
+
+        A search that raises or is cancelled still finalizes its search run.
+        """
+        self._run_id: int | None = None
+        try:
+            return await self._process_request(
+                request_id, progress_callback, search_mode, cancellation_check
+            )
+        except BaseException as exc:
+            if self._run_id is not None:
+                await SearchHistoryService(self.db).abandon_run(self._run_id, exc)
+            raise
+
+    async def _process_request(
+        self,
+        request_id: int,
+        progress_callback: ProgressCallback | None,
+        search_mode: str,
+        cancellation_check: CancellationCheck | None,
     ) -> dict:
         """
         Process a TV request search.
@@ -658,6 +681,7 @@ class TVDecisionService:
                 "search_episodes": True,
             },
         )
+        self._run_id = search_run.id
         await self.db.commit()
         if progress_callback is not None:
             await progress_callback(
@@ -723,6 +747,7 @@ class TVDecisionService:
 
         all_evaluated_releases: list[ReleaseEvaluation] = []
         all_search_errors: list[str] = []
+        query_count = 0
         passing_pack_count = 0
         episode_evaluations: list[tuple[int, int, ReleaseEvaluation]] = []
 
@@ -781,6 +806,7 @@ class TVDecisionService:
                 all_selected_releases.append(evaluation)
 
         if not full_search and pack_eligible_seasons:
+            query_count += sum(season in pack_eligible_season_set for season in requested_seasons)
             (
                 pack_evaluations,
                 pack_errors,
@@ -799,6 +825,7 @@ class TVDecisionService:
         exact_targets = [target for target in exact_targets if target[0] not in covered_seasons]
         uncovered_episode_target_keys = set(exact_targets)
         if exact_targets:
+            query_count += len(exact_targets)
             (
                 exact_evaluations,
                 exact_candidates,
@@ -850,6 +877,7 @@ class TVDecisionService:
                         "subtitle": "Searching TV categories by show title for season, multi-season, and complete-series packs.",
                     }
                 )
+            query_count += 1
             (
                 pack_evaluations,
                 pack_errors,
@@ -932,6 +960,23 @@ class TVDecisionService:
 
         search_cancelled = cancellation_check is not None and cancellation_check()
 
+        # Tell the caller when indexer queries failed, so that an outage is not
+        # reported as a search that found nothing.
+        failure: dict[str, Any] = {}
+        if all_search_errors:
+            total_failure = not all_evaluated_releases and len(all_search_errors) >= query_count
+            failure = {
+                "search_failed" if total_failure else "warning": (
+                    f"{len(all_search_errors)} of {query_count} indexer queries failed: "
+                    + "; ".join(sorted(set(all_search_errors)))[:300]
+                )
+            }
+        failed_run: dict[str, Any] = (
+            {"status": "failed", "error": failure["search_failed"]}
+            if "search_failed" in failure
+            else {}
+        )
+
         async def finish(
             *,
             outcome: str | None,
@@ -948,11 +993,13 @@ class TVDecisionService:
                 stored_releases_by_key=stored_releases_by_key,
                 failures=all_search_errors,
                 outcome=request.status.value if outcome is None else outcome,
+                **failed_run,
             )
             response: dict[str, Any] = {
                 "status": request.status.value if status is None else status,
                 "selected_releases": [],
                 "message": message,
+                **failure,
             }
             if cancelled is not None:
                 response["cancelled"] = cancelled
@@ -1092,6 +1139,7 @@ class TVDecisionService:
                     else action_result["message"]
                 ),
                 "cancelled": search_cancelled,
+                **failure,
             }
 
         if search_cancelled:
@@ -1132,7 +1180,9 @@ class TVDecisionService:
             if rejection_reasons
             else "All releases rejected by rules"
         )
-        if all_errors:
+        if "search_failed" in failure:
+            error_msg = f"Search errors: {'; '.join(all_errors)[:400]}"
+        elif all_errors:
             error_msg = f"Search errors: {'; '.join(all_errors)[:200]}. {error_msg}"
 
         logger.info(
@@ -1182,6 +1232,7 @@ class TVDecisionService:
             ]
             + [{"reason": error, "category": "failure"} for error in all_errors],
             outcome="pending",
+            **failed_run,
             counts=history.summarize_counts(
                 all_evaluated_releases,
                 extra={
@@ -1197,4 +1248,5 @@ class TVDecisionService:
             "message": f"No releases passed rules. {len(all_evaluated_releases)} releases evaluated.",
             "rejection_reasons": list(set(rejection_reasons))[:5],
             "search_errors": all_errors,
+            **failure,
         }

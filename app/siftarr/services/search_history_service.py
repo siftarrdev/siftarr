@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.siftarr.models._base import utc_now
 from app.siftarr.models.release import Release
+from app.siftarr.models.request import Request, RequestStatus
 from app.siftarr.models.search_history import SearchRun, SearchRunCandidate
 from app.siftarr.models.staged_torrent import StagedTorrent
 from app.siftarr.services.decisions.rule_engine import ReleaseEvaluation
@@ -144,6 +145,24 @@ class SearchHistoryService:
             status="failed",
             error=str(error),
         )
+
+    async def abandon_run(self, run_id: int, error: BaseException) -> None:
+        """Finalize a run whose search raised or was cancelled.
+
+        Rolls back the interrupted work first, and returns a request that the
+        search left in ``searching`` to ``pending``.
+        """
+        await self.db.rollback()
+        run = await self.db.get(SearchRun, run_id, populate_existing=True)
+        if run is None:
+            return
+        request = await self.db.get(Request, run.request_id, populate_existing=True)
+        if request is not None and request.status == RequestStatus.SEARCHING:
+            request.status = RequestStatus.PENDING
+        if run.status == "running":
+            await self.fail_run(run, str(error) or type(error).__name__)
+        else:
+            await self.db.commit()
 
     async def list_runs(
         self,

@@ -109,10 +109,19 @@ class ProwlarrSearchResult(BaseModel):
     query_strategy: str | None = None
     source: str | None = None
     hit_limit: bool = False
+    # A query failed but others returned releases: the results are incomplete.
+    warning: str | None = None
 
 
 class ProwlarrService:
     """Service for interacting with Prowlarr API."""
+
+    # httpx applies READ_TIMEOUT_SECONDS to each read, so a response that trickles
+    # never trips it. Prowlarr answers only after all indexers have, so a slow
+    # indexer may use the whole read timeout before the first byte; the total
+    # allows that again for the transfer.
+    READ_TIMEOUT_SECONDS = 60.0
+    TOTAL_TIMEOUT_SECONDS = 120.0
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -304,12 +313,13 @@ class ProwlarrService:
         error_message = None
         client = await get_shared_client()
         try:
-            response = await client.get(
-                endpoint,
-                headers=headers,
-                params=params,
-                timeout=60.0,
-            )
+            async with asyncio.timeout(self.TOTAL_TIMEOUT_SECONDS):
+                response = await client.get(
+                    endpoint,
+                    headers=headers,
+                    params=params,
+                    timeout=self.READ_TIMEOUT_SECONDS,
+                )
             if response.status_code == 200:
                 results = response.json()
                 for release_data in self._extract_release_items(results):
@@ -339,8 +349,22 @@ class ProwlarrService:
                     params.get("query"),
                     response.status_code,
                 )
+        except TimeoutError:
+            error_message = f"Prowlarr did not finish within {self.TOTAL_TIMEOUT_SECONDS:g} s"
+            logger.warning(
+                "Prowlarr search timed out: type=%s query=%s",
+                params.get("type"),
+                params.get("query"),
+            )
+        except httpx.ReadTimeout:
+            error_message = f"Prowlarr sent nothing for {self.READ_TIMEOUT_SECONDS:g} s"
+            logger.warning(
+                "Prowlarr search timed out: type=%s query=%s",
+                params.get("type"),
+                params.get("query"),
+            )
         except httpx.RequestError as e:
-            error_message = f"Request error: {e}"
+            error_message = f"Request error: {str(e) or type(e).__name__}"
             logger.exception(
                 "Prowlarr search request error: type=%s query=%s",
                 params.get("type"),
@@ -666,6 +690,7 @@ class ProwlarrService:
         all_releases: list[ProwlarrRelease] = []
         pages_searched = 0
         hit_limit = False
+        page_error: str | None = None
         seen_release_keys: set[str] = set()
 
         logger.info(
@@ -755,6 +780,7 @@ class ProwlarrService:
                 break
 
             all_releases.extend(new_releases)
+            page_error = result.error
             if result.error or result.is_short_page:
                 reason = "error" if result.error else "short page"
                 await stop(f"Stopped season {season}: {reason} after {pages_searched} page(s).")
@@ -794,7 +820,8 @@ class ProwlarrService:
         return ProwlarrSearchResult(
             releases=all_releases,
             query_time_ms=total_query_time_ms,
-            error=None if all_releases else "No releases found",
+            error=None if all_releases else page_error,
+            warning=page_error if all_releases else None,
             page_size=page_size,
             page_count=len(all_releases),
             source="prowlarr",
