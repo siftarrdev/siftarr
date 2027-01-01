@@ -86,9 +86,9 @@ Automatic selection excludes releases reporting zero seeders. Small reported swa
 also receive a bounded score penalty: 40 points for one or two seeders, and 10 points
 for three or four. Equal adjusted scores use seeders as a tie-break.
 
-An indexer count is an observation, not a health check. A saved search result does not
-become fresh merely because it is loaded again. Approval must distinguish current rule
-evaluation from the age of the underlying seeder observation.
+A manual download or approval asks for confirmation when the indexer reported two
+seeders or fewer. It does not ask when the count is unknown, for example for usenet
+results. An indexer count is an observation, not a health check.
 
 ## Environment settings
 
@@ -104,7 +104,6 @@ deployment must restart with the changed environment for new values to take effe
 | `RELEASE_LOW_SEED_PENALTY` | 40 | One or two reported seeders |
 | `RELEASE_MARGINAL_SEED_PENALTY` | 10 | Three or four reported seeders |
 | `TV_EPISODE_FALLBACK_MAX_SIZE_GB` | 3 | Exact-episode fallback ceiling; zero disables |
-| `RELEASE_OBSERVATION_MAX_AGE_HOURS` | 24 | Threshold for stale approval evidence |
 | `DOWNLOAD_STALL_WARNING_HOURS` | 6 | No-progress warning threshold |
 | `DOWNLOAD_STALL_RECOVERY_HOURS` | 24 | User-confirmed recovery threshold |
 | `RELEASE_FAILURE_COOLDOWN_HOURS` | 24 | Temporary failed-release suppression |

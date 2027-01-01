@@ -130,7 +130,6 @@ async def test_confirmation_conflict_does_not_update_stored_score(mock_db, monke
         indexer="test",
     )
     monkeypatch.setattr(dashboard_actions, "build_prowlarr_release", lambda _: candidate)
-    monkeypatch.setattr(dashboard_actions, "snapshot_warnings", lambda _: [])
     monkeypatch.setattr(dashboard_actions, "identity_warning", lambda *_: None)
     evaluation = MagicMock(
         passed=False, total_score=-50, rejection_reason="current rule failure", matches=[]

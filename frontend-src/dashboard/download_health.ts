@@ -153,7 +153,12 @@ export async function confirmDownloadHealthRecovery(attemptId: number, button?: 
     disposition === 'permanent_rejection'
       ? 'Permanently reject this exact failed release and review a replacement? The original torrent and files will remain in qBittorrent.'
       : 'Confirm replacement review for this exact failed release? The original torrent and files will remain in qBittorrent.';
-  if (!window.confirm(message)) return;
+  const confirmed = await window.siftarrConfirm({
+    title: 'Confirm replacement review',
+    message,
+    confirmLabel: disposition === 'permanent_rejection' ? 'Reject and review' : 'Review replacement',
+  });
+  if (!confirmed) return;
   if (button) button.setAttribute('disabled', 'true');
   try {
     const response = await fetch(`/api/download-health/${attemptId}/recover`, {

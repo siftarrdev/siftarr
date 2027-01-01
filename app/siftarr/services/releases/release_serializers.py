@@ -232,12 +232,18 @@ def _serialize_release_payload(
     rule_evidence: dict[str, object],
 ) -> dict[str, object]:
     status = "passed" if evaluation.passed else "rejected"
+    # Without an observation, a zero count is a placeholder (see seeder_warning).
+    seeders_unknown = (
+        not release.seeders
+        and hasattr(release, "seeders_observed_at")
+        and release.seeders_observed_at is None
+    )
     payload: dict[str, object] = {
         "title": release.title,
         "_size_bytes": release.size,
         "size_bytes": release.size,
         "size": format_release_size(release.size),
-        "seeders": release.seeders,
+        "seeders": None if seeders_unknown else release.seeders,
         "leechers": release.leechers,
         "indexer": release.indexer,
         "resolution": release.resolution,

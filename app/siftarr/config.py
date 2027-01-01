@@ -161,7 +161,6 @@ class Settings(BaseSettings):
     release_low_seed_penalty: int = Field(default=40, ge=0, le=500)
     release_marginal_seed_penalty: int = Field(default=10, ge=0, le=500)
     tv_episode_fallback_max_size_gb: float = Field(default=3.0, ge=0, le=100)
-    release_observation_max_age_hours: int = Field(default=24, ge=1)
     download_stall_warning_hours: int = Field(default=6, ge=1)
     download_stall_recovery_hours: int = Field(default=24, ge=1)
     release_failure_cooldown_hours: int = Field(default=24, ge=1)

@@ -188,7 +188,7 @@ function qbitManagedActions(managed: QbitManaged | null | undefined, card = fals
   if (!Number.isInteger(requestId) || !Number.isInteger(torrentId)) return '';
   const classes = card ? 'btn-ghost btn-sm' : 'text-brand-400 hover:text-brand-300 font-medium';
   const deleteClasses = card ? 'btn-danger btn-sm' : 'text-red-400 hover:text-red-300 font-medium';
-  return `<button type="button" onclick="openRequestDetails(${requestId})" class="${classes}">Details</button><button type="button" onclick="checkNow(${torrentId})" class="${classes}">Check Now</button><button type="button" onclick="if (confirm('Delete this torrent and downloaded data from qBittorrent, then return the request to pending?')) postStagedAction('/staged/${torrentId}/delete-download', '/?tab=downloading')" class="${deleteClasses}">Delete</button>`;
+  return `<button type="button" onclick="openRequestDetails(${requestId})" class="${classes}">Details</button><button type="button" onclick="checkNow(${torrentId})" class="${classes}">Check Now</button><button type="button" onclick="deleteDownload(${torrentId})" class="${deleteClasses}">Delete</button>`;
 }
 
 function qbitBytes(value: unknown): string {
@@ -604,11 +604,24 @@ export async function checkNow(torrentId: number | string) {
   }
 }
 
+export async function deleteDownload(torrentId: number) {
+  const confirmed = await window.siftarrConfirm({
+    title: 'Delete download',
+    message: 'Delete this torrent and downloaded data from qBittorrent, then return the request to pending?',
+    confirmLabel: 'Delete download',
+  });
+  if (confirmed) await postStagedAction(`/staged/${torrentId}/delete-download`, '/?tab=downloading');
+}
+
 export async function postStagedAction(actionUrl: string, redirectTo = '/?tab=staged') {
   try {
     const formData = new FormData();
     formData.append('redirect_to', redirectTo);
-    const { response, cancelled } = await postWithConfirm(actionUrl, formData, promptEachWarning('Approve anyway?'));
+    const { response, cancelled } = await postWithConfirm(
+      actionUrl,
+      formData,
+      promptEachWarning('Approve anyway?', 'Approve anyway'),
+    );
     if (cancelled) return;
     if (!response.ok) {
       const errorData = await response.json().catch(() => null);
@@ -655,7 +668,8 @@ export async function bulkStagedAction(action: string) {
         byCode.get(warning.code).push(`#${warning.torrent_id} ${warning.title}: ${warning.message}`);
       });
       return Array.from(byCode, ([code, messages]) => ({
-        text: `${messages.join('\n')}\n\nApprove these anyway?`,
+        message: `${messages.join('\n')}\n\nApprove these anyway?`,
+        confirmLabel: 'Approve anyway',
         code,
       }));
     });
@@ -715,6 +729,7 @@ export async function openStagedReview(torrentId) {
 Object.assign(window, {
   checkNow,
   postStagedAction,
+  deleteDownload,
   bulkStagedAction,
   refreshStagedTabData,
   refreshDownloadingTabData,
