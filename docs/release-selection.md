@@ -24,6 +24,8 @@ The Torrent Status tab shows persisted download health. Warnings start after six
 hours without progress; stalled torrents become eligible for replacement review
 after 24 hours by default. Paused, stopped, queued, and checking time does not count.
 Missing torrents are reported separately and never count as completed downloads.
+A missing torrent leaves the list when Plex has the movie or every episode that
+the torrent targets. A pack does not target episodes that aired after it was picked.
 
 Choosing **Review replacement** requires confirmation and checks qBittorrent again.
 The action is refused if the torrent has resumed or completed, is suspended, or no
