@@ -182,10 +182,14 @@ class ProwlarrService:
                 file_paths = safe_paths
         observed_at = datetime.now(UTC) if files is not None or file_paths is not None else None
 
+        # Usenet has no swarm. Without an observation time, a zero count means unknown.
+        is_usenet = str(release.get("protocol", "")).lower() == "usenet"
+        seeders = None if is_usenet else release.get("seeders")
+
         return ProwlarrRelease(
             title=title,
             size=release.get("size", 0),
-            seeders=release.get("seeders", 0),
+            seeders=seeders or 0,
             leechers=release.get("leechers", 0),
             download_url=release.get("downloadUrl", ""),
             magnet_url=release.get("magnetUrl"),
@@ -200,7 +204,7 @@ class ProwlarrService:
             files=files,
             file_paths=file_paths,
             file_metadata_observed_at=observed_at,
-            seeders_observed_at=datetime.now(UTC) if release.get("seeders") is not None else None,
+            seeders_observed_at=datetime.now(UTC) if seeders is not None else None,
         )
 
     @staticmethod

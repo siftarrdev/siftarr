@@ -19,7 +19,7 @@ export function escapeHtml(value) {
 /**
  * POST form data as JSON-accepting fetch. On a 409 with `detail.warnings`, ask the user
  * to confirm each prompt, append `confirm_<code>=true` for the confirmed codes, and
- * re-POST once. `buildPrompts` maps the server warnings to confirm() prompts.
+ * re-POST once. `buildPrompts` maps the server warnings to dialog prompts.
  * Returns `cancelled: true` (no retry) when the user declines any prompt.
  */
 export async function postWithConfirm(url, formData, buildPrompts) {
@@ -28,9 +28,10 @@ export async function postWithConfirm(url, formData, buildPrompts) {
   if (response.status === 409) {
     const conflict = await response.json().catch(() => null);
     const codes = new Set();
-    for (const prompt of buildPrompts(conflict?.detail?.warnings || [])) {
-      if (!window.confirm(prompt.text)) return { response, cancelled: true };
-      if (prompt.code) codes.add(prompt.code);
+    for (const { code, ...prompt } of buildPrompts(conflict?.detail?.warnings || [])) {
+      const title = WARNING_TITLES[code] || 'Please confirm';
+      if (!(await window.siftarrConfirm({ title, ...prompt }))) return { response, cancelled: true };
+      if (code) codes.add(code);
     }
     codes.forEach((code) => formData.append(`confirm_${code}`, 'true'));
     response = await post();
@@ -38,9 +39,17 @@ export async function postWithConfirm(url, formData, buildPrompts) {
   return { response, cancelled: false };
 }
 
-/** One confirm() prompt per warning: "<message>\n\n<suffix>". */
-export function promptEachWarning(suffix) {
-  return (warnings) => warnings.map((warning) => ({ text: `${warning.message}\n\n${suffix}`, code: warning.code }));
+const WARNING_TITLES = {
+  identity: 'Title may not match',
+  rules: 'Release fails current rules',
+  seeders: 'Low seeder count',
+  rejected: 'Release was rejected before',
+};
+
+/** One prompt per warning: its message, then the question. */
+export function promptEachWarning(question, confirmLabel) {
+  return (warnings) =>
+    warnings.map((warning) => ({ message: `${warning.message}\n\n${question}`, confirmLabel, code: warning.code }));
 }
 
 /** Fetch the current page HTML and parse it, or return null when the request fails. */

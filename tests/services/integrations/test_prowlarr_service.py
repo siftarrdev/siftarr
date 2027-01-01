@@ -206,6 +206,11 @@ class TestParseReleaseInfo:
 
         assert release.uploaded_by == expected
 
+    @pytest.mark.parametrize("raw", [{}, {"seeders": None}, {"protocol": "usenet", "seeders": 0}])
+    def test_unknown_seeder_count_is_not_an_observation(self, prowlarr_service, raw):
+        release = prowlarr_service._parse_release_info({"indexer": "Test", "title": "X", **raw})
+        assert release.seeders_observed_at is None
+
     def test_alternate_file_count_field(self, prowlarr_service):
         release = prowlarr_service._parse_release_info(
             {"title": "Movie", "indexer": "Test", "fileCount": 1}

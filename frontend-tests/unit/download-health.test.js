@@ -13,7 +13,7 @@ const problem = {
 describe('download health review', () => {
   beforeEach(() => {
     document.body.innerHTML = '<section data-download-health><div data-download-health-list></div></section>';
-    window.confirm = vi.fn();
+    window.siftarrConfirm = vi.fn();
     window.showToast = vi.fn();
     window.openRequestDetails = vi.fn().mockResolvedValue(undefined);
     window.focusTvEpisode = vi.fn();
@@ -29,7 +29,7 @@ describe('download health review', () => {
 
   it('does not send a recovery request when confirmation is cancelled', async () => {
     renderDownloadHealth([problem]);
-    window.confirm.mockReturnValue(false);
+    window.siftarrConfirm.mockResolvedValue(false);
     await confirmDownloadHealthRecovery(problem.id);
     expect(fetch).not.toHaveBeenCalled();
     expect(window.openRequestDetails).not.toHaveBeenCalled();
@@ -37,7 +37,7 @@ describe('download health review', () => {
 
   it('opens the existing episode details after confirmed recovery without starting a search', async () => {
     renderDownloadHealth([problem]);
-    window.confirm.mockReturnValue(true);
+    window.siftarrConfirm.mockResolvedValue(true);
     global.fetch = vi
       .fn()
       .mockResolvedValueOnce(
@@ -53,7 +53,7 @@ describe('download health review', () => {
 
   it('shows a fresh-state conflict and does not navigate on a refused recovery', async () => {
     renderDownloadHealth([problem]);
-    window.confirm.mockReturnValue(true);
+    window.siftarrConfirm.mockResolvedValue(true);
     global.fetch = vi
       .fn()
       .mockResolvedValue(new Response(JSON.stringify({ detail: 'Torrent has resumed' }), { status: 409 }));

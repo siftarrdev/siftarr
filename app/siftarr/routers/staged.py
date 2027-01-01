@@ -61,6 +61,7 @@ from app.siftarr.services.releases.release_storage import (
 from app.siftarr.services.releases.release_validation_service import (
     ReleaseWarning,
     identity_warning,
+    seeder_warning,
 )
 from app.siftarr.services.search_history_service import SearchHistoryService
 from app.siftarr.services.staging_decision_log import (
@@ -364,17 +365,15 @@ async def _approval_warnings(
             source = stored
     warnings: list[ReleaseWarning] = []
     if stored is None:
-        warnings.extend(
-            [
-                ReleaseWarning(
-                    "rules",
-                    "Current rules cannot be verified because the source release is missing",
-                ),
-                ReleaseWarning(
-                    "seeders", "Seeder observation time is unknown for this legacy staged release"
-                ),
-            ]
+        warnings.append(
+            ReleaseWarning(
+                "rules",
+                "Current rules cannot be verified because the source release is missing",
+            )
         )
+        low_seeders = seeder_warning(torrent.seeders_snapshot, observed=True)
+        if low_seeders:
+            warnings.append(low_seeders)
     else:
         media_type = (
             request.media_type.value
@@ -398,21 +397,11 @@ async def _approval_warnings(
             warnings.append(
                 ReleaseWarning("rules", current.rejection_reason or "Release fails current rules")
             )
-        observed = stored_seeders_observed_at(stored)
-        if observed is None:
-            warnings.append(ReleaseWarning("seeders", "Seeder observation time is unknown"))
-        else:
-            if observed.tzinfo is None:
-                observed = observed.replace(tzinfo=UTC)
-            age_hours = (datetime.now(UTC) - observed).total_seconds() / 3600
-            max_age = get_settings().release_observation_max_age_hours
-            if age_hours > max_age or stored.seeders <= 0:
-                warnings.append(
-                    ReleaseWarning(
-                        "seeders",
-                        f"Seeder count {stored.seeders} was observed {age_hours:.1f} hours ago at {observed.isoformat()}",
-                    )
-                )
+        low_seeders = seeder_warning(
+            stored.seeders, observed=stored_seeders_observed_at(stored) is not None
+        )
+        if low_seeders:
+            warnings.append(low_seeders)
     identity = identity_warning(request, source)
     if identity:
         warnings.append(identity)

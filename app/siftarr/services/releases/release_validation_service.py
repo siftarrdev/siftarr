@@ -10,6 +10,8 @@ from app.siftarr.services.releases.release_parser import (
     tv_release_identity_rejection_reason,
 )
 
+LOW_SEEDER_WARNING_THRESHOLD = 2
+
 
 @dataclass(frozen=True)
 class ReleaseWarning:
@@ -36,27 +38,21 @@ def identity_warning(request: object, release: object) -> ReleaseWarning | None:
     return ReleaseWarning("identity", reason) if reason else None
 
 
-def snapshot_warnings(release: object) -> list[ReleaseWarning]:
-    warnings: list[ReleaseWarning] = []
-    if getattr(release, "passed_rules", None) is False:
-        warnings.append(
-            ReleaseWarning(
-                "rules",
-                str(
-                    getattr(release, "rejection_reason", None)
-                    or "Release no longer passes current rules"
-                ),
-            )
-        )
-    observed_seeders = getattr(release, "seeders", getattr(release, "seeders_snapshot", None))
-    if observed_seeders is not None and int(observed_seeders or 0) <= 0:
-        warnings.append(
-            ReleaseWarning(
-                "seeders",
-                "Last observed seeder count is zero; this is not a fresh indexer health check",
-            )
-        )
-    return warnings
+def seeder_warning(seeders: int | None, *, observed: bool) -> ReleaseWarning | None:
+    """Warn when the reported seeder count is known and low.
+
+    A zero without an indexer observation means unknown (usenet results have no
+    seeders), because stored releases cannot hold a null count.
+    """
+    if seeders is None or (seeders <= 0 and not observed):
+        return None
+    if seeders > LOW_SEEDER_WARNING_THRESHOLD:
+        return None
+    noun = "seeder" if seeders == 1 else "seeders"
+    return ReleaseWarning(
+        "seeders",
+        f"The indexer reported {seeders} {noun}. The download may stall or never finish.",
+    )
 
 
 async def apply_dispositions(

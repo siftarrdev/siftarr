@@ -4,7 +4,7 @@ import { approveRelease } from '../../frontend-src/dashboard/releases.ts';
 describe('release approval warnings', () => {
   beforeEach(() => {
     window.showToast = vi.fn();
-    window.confirm = vi.fn();
+    window.siftarrConfirm = vi.fn();
   });
 
   it('cancels without retrying and only resubmits explicitly requested flags', async () => {
@@ -18,10 +18,11 @@ describe('release approval warnings', () => {
         headers: { 'Content-Type': 'application/json' },
       }),
     );
-    window.confirm.mockReturnValue(false);
+    window.siftarrConfirm.mockResolvedValue(false);
 
     await approveRelease(button);
     expect(fetch).toHaveBeenCalledTimes(1);
+    expect(button.disabled).toBe(false);
 
     const confirmedButton = document.createElement('button');
     confirmedButton.dataset.stageUrl = button.dataset.stageUrl;
@@ -36,7 +37,7 @@ describe('release approval warnings', () => {
         }),
       )
       .mockResolvedValueOnce(new Response(JSON.stringify({ message: 'ok' }), { status: 200 }));
-    window.confirm.mockReturnValue(true);
+    window.siftarrConfirm.mockResolvedValue(true);
     await approveRelease(confirmedButton);
     expect(fetch).toHaveBeenCalledTimes(2);
     const retryBody = fetch.mock.calls[1][1].body;

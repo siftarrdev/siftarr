@@ -14,21 +14,29 @@ export async function postWithConfirm(url, formData, buildPrompts) {
   if (response.status === 409) {
     const conflict = await response.json().catch(() => null);
     const codes = new Set();
-    for (const prompt of buildPrompts(conflict?.detail?.warnings || [])) {
-      if (!window.confirm(prompt.text)) return { response, cancelled: true };
-      if (prompt.code) codes.add(prompt.code);
+    for (const { code, ...prompt } of buildPrompts(conflict?.detail?.warnings || [])) {
+      const title = WARNING_TITLES[code] || 'Please confirm';
+      if (!(await window.siftarrConfirm({ title, ...prompt }))) return { response, cancelled: true };
+      if (code) codes.add(code);
     }
     codes.forEach((code) => formData.append(`confirm_${code}`, 'true'));
     response = await post();
   }
   return { response, cancelled: false };
 }
-export function promptEachWarning(suffix) {
+const WARNING_TITLES = {
+  identity: 'Title may not match',
+  rules: 'Release fails current rules',
+  seeders: 'Low seeder count',
+  rejected: 'Release was rejected before',
+};
+export function promptEachWarning(question, confirmLabel) {
   return (warnings) =>
     warnings.map((warning) => ({
-      text: `${warning.message}
+      message: `${warning.message}
 
-${suffix}`,
+${question}`,
+      confirmLabel,
       code: warning.code,
     }));
 }

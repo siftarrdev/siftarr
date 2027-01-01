@@ -16,6 +16,7 @@ from app.siftarr.services import staging_decision_log
 from app.siftarr.services.decisions.rule_engine import clear_engine_caches
 from app.siftarr.services.decisions.rule_service import RuleService
 from app.siftarr.services.releases.release_disposition_service import ReleaseDispositionService
+from app.siftarr.services.releases.release_validation_service import seeder_warning
 
 
 @pytest.fixture
@@ -119,17 +120,39 @@ async def test_new_rule_rejects_existing_stage_before_qbit_and_requires_specific
     assert len(torrent.rule_fingerprint) == 64
 
 
-async def test_stale_seed_observation_requires_seeder_confirmation(approval_db, monkeypatch):
+async def test_low_seeder_count_requires_seeder_confirmation(approval_db, monkeypatch):
     _, release, torrent = await make_stage(approval_db)
-    release.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=2)
+    release.seeders = 2
     await approval_db.commit()
     qbit_factory = MagicMock()
     monkeypatch.setattr(staged, "QbittorrentService", qbit_factory)
     with pytest.raises(HTTPException) as blocked:
         await staged.approve_staged_torrent(torrent.id, http_request(), db=approval_db)
     assert {item["code"] for item in warning_details(blocked.value)} == {"seeders"}
-    assert "observed" in warning_details(blocked.value)[0]["message"]
     qbit_factory.assert_not_called()
+
+
+async def test_old_observation_of_a_seeded_release_does_not_warn(approval_db):
+    request, release, torrent = await make_stage(approval_db)
+    release.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=30)
+    await approval_db.commit()
+    assert await staged._approval_warnings(approval_db, torrent, request) == []
+
+
+@pytest.mark.parametrize(
+    ("seeders", "observed", "warns"),
+    [
+        (2, True, True),
+        (3, True, False),
+        (0, True, True),
+        (1, False, True),
+        # Unknown: usenet and other results without a reported count.
+        (0, False, False),
+        (None, True, False),
+    ],
+)
+def test_seeder_warning_threshold(seeders, observed, warns):
+    assert (seeder_warning(seeders, observed=observed) is not None) is warns
 
 
 async def test_bulk_preflights_every_candidate_before_any_qbit_add(approval_db, monkeypatch):
@@ -171,7 +194,7 @@ async def test_missing_source_is_explicit_legacy_warning_and_missing_request_fai
 ):
     request, _, torrent = await make_stage(approval_db, source=False)
     warnings = await staged._approval_warnings(approval_db, torrent, request)
-    assert {item["code"] for item in warnings} == {"rules", "seeders"}
+    assert {item["code"] for item in warnings} == {"rules"}
     with pytest.raises(HTTPException):
         await staged._approval_warnings(approval_db, torrent, None)
     assert staged._confirmation_given(False) is False
@@ -252,5 +275,5 @@ async def test_known_archive_and_observation_time_survive_storage_staging_and_ap
     assert release.file_paths is not None
     assert sidecar["release"]["file_paths"] == list(release.file_paths)
     warnings = await staged._approval_warnings(approval_db, stage, request)
-    assert any(item["code"] == "seeders" for item in warnings)
+    assert not any(item["code"] == "seeders" for item in warnings)
     assert stage.score == -100

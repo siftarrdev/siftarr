@@ -253,6 +253,7 @@ Static assets.
 - `js/staging_decision_log.js` — generated client-side fetching, URL-backed filters, pagination, and raw JSON expansion for the Rules decision-log page; source is `frontend-src/staging_decision_log.ts`
 - `frontend-src/dashboard/download_health.ts` — dashboard health warnings and explicit non-destructive recovery confirmation
 - `js/progress_stream.js` — generated Settings Overseerr sync / Plex rescan SSE progress bar handling; source is `frontend-src/progress_stream.ts`
+- `frontend-src/confirm_dialog.ts` — the shared in-app confirmation dialog (`window.siftarrConfirm` and `data-confirm` on forms), loaded by `base.html` on every page; do not use native `confirm()`
 - `js/stats.js` — generated Stats API fetch/range handling and lightweight bar/time-series chart rendering; source is `frontend-src/stats.ts`
 - favicon assets
 

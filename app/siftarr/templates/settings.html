@@ -592,7 +592,12 @@ async function copyApiKey() {
 }
 
 async function regenerateApiKey() {
-    if (!confirm('Regenerate API key? Any systems using the current key will stop working.')) {
+    const confirmed = await window.siftarrConfirm({
+        title: 'Regenerate API key',
+        message: 'Regenerate API key? Any systems using the current key will stop working.',
+        confirmLabel: 'Regenerate key',
+    });
+    if (!confirmed) {
         return;
     }
 

@@ -45,7 +45,7 @@ from app.siftarr.services.releases.release_storage import (
 from app.siftarr.services.releases.release_validation_service import (
     ReleaseWarning,
     identity_warning,
-    snapshot_warnings,
+    seeder_warning,
 )
 from app.siftarr.services.releases.staging_service import StagingService
 from app.siftarr.services.request_service import (
@@ -156,6 +156,12 @@ async def _persist_manual_candidate_uncommitted(
     record.rejection_reason = evaluation.rejection_reason
     record.rule_evidence = compact_rule_evidence(evaluation)
     record.search_source = "manual"
+    record.release_parse_metadata = {
+        **(record.release_parse_metadata or {}),
+        "seeders_observed_at": candidate.seeders_observed_at.isoformat()
+        if candidate.seeders_observed_at
+        else None,
+    }
     if durable_rejection is not None:
         record.passed_rules = False
         record.rejection_reason = prior_rejection_reason or durable_rejection.reason
@@ -198,25 +204,12 @@ async def _require_release_confirmations(
                 allow_episode_size_fallback=prior_fallback
                 or release.id in (allow_size_fallback_release_ids or set()),
             )
-        found = snapshot_warnings(release)
-        # The persisted passed_rules value is historical. Only the current
-        # engine result controls the rules confirmation at handoff.
-        found = [warning for warning in found if warning.code != "rules"]
-        found = [warning for warning in found if warning.code != "seeders"]
-        observed = stored_seeders_observed_at(release)
-        if observed is None:
-            found.append(ReleaseWarning("seeders", "Seeder observation time is unknown"))
-        else:
-            if observed.tzinfo is None:
-                observed = observed.replace(tzinfo=UTC)
-            age_hours = (datetime.now(UTC) - observed).total_seconds() / 3600
-            if age_hours > get_settings().release_observation_max_age_hours or release.seeders <= 0:
-                found.append(
-                    ReleaseWarning(
-                        "seeders",
-                        f"Seeder count {release.seeders} was observed {age_hours:.1f} hours ago at {observed.isoformat()}",
-                    )
-                )
+        found: list[ReleaseWarning] = []
+        low_seeders = seeder_warning(
+            release.seeders, observed=stored_seeders_observed_at(release) is not None
+        )
+        if low_seeders:
+            found.append(low_seeders)
         if not evaluation.passed:
             found.append(
                 ReleaseWarning(
@@ -566,7 +559,7 @@ async def use_manual_release(
     http_request: FastAPIRequest,
     title: str = Form(...),
     size: int = Form(...),
-    seeders: int = Form(default=0),
+    seeders: int | None = Form(default=None),
     leechers: int = Form(default=0),
     indexer: str = Form(...),
     download_url: str = Form(default=""),
@@ -598,7 +591,8 @@ async def use_manual_release(
     release = ProwlarrRelease(
         title=title,
         size=size,
-        seeders=seeders,
+        seeders=seeders or 0,
+        seeders_observed_at=datetime.now(UTC) if seeders is not None else None,
         leechers=leechers,
         download_url=download_url,
         magnet_url=magnet_url,

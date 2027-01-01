@@ -309,7 +309,8 @@ export function renderReleaseCard(release, requestId, options = {}) {
         JSON.stringify({
           title: release.title || '',
           size: release.size_bytes ?? 0,
-          seeders: release.seeders ?? 0,
+          // An unknown count is left out, not sent as 0.
+          ...(release.seeders != null && { seeders: release.seeders }),
           leechers: release.leechers ?? 0,
           indexer: release.indexer || '',
           download_url: release.download_url || '',
@@ -1261,7 +1262,8 @@ export async function bulkDetailsStagedAction(requestId, action) {
         byCode.get(warning.code).push(`${stagedItemName(warning.torrent_id, warning.title)}: ${warning.message}`);
       });
       return Array.from(byCode, ([code, messages]) => ({
-        text: `${messages.join('\n')}\n\nApprove these anyway?`,
+        message: `${messages.join('\n')}\n\nApprove these anyway?`,
+        confirmLabel: 'Approve anyway',
         code,
       }));
     });
@@ -1955,6 +1957,11 @@ async function submitReleaseAction(btn, approveNow = false) {
   btn.disabled = true;
   btn.setAttribute('aria-busy', 'true');
   btn.classList.add('opacity-50');
+  const restoreButton = () => {
+    btn.disabled = false;
+    btn.removeAttribute('aria-busy');
+    btn.classList.remove('opacity-50');
+  };
   try {
     const formData = new FormData();
     for (const [key, value] of Object.entries(fields)) {
@@ -1964,9 +1971,13 @@ async function submitReleaseAction(btn, approveNow = false) {
     const { response: resp, cancelled } = await postWithConfirm(
       url,
       formData,
-      promptEachWarning('Continue with this exact release?'),
+      promptEachWarning('Continue with this exact release?', approveNow ? 'Download anyway' : 'Stage anyway'),
     );
-    if (cancelled) return;
+    if (cancelled) {
+      restoreButton();
+      btn.focus();
+      return;
+    }
     if (!resp.ok) {
       const errData = await resp.json().catch(() => null);
       throw new Error(errData?.detail || errData?.message || `HTTP ${resp.status}`);
@@ -1979,9 +1990,7 @@ async function submitReleaseAction(btn, approveNow = false) {
       requestId ? window.reloadOpenDetailsIfActive?.(requestId) : Promise.resolve(),
     ]);
   } catch (err) {
-    btn.disabled = false;
-    btn.removeAttribute('aria-busy');
-    btn.classList.remove('opacity-50');
+    restoreButton();
     window.showToast('Error: ' + err.message);
   }
 }
@@ -2025,8 +2034,17 @@ export async function stageIndividualEpisodes(btn, requestId, seasonNumber) {
   try {
     const actionUrl = '/requests/' + requestId + '/seasons/' + seasonNumber + '/stage-individual-episodes';
     const formData = new FormData();
-    const { response: resp, cancelled } = await postWithConfirm(actionUrl, formData, promptEachWarning('Continue?'));
-    if (cancelled) return;
+    const { response: resp, cancelled } = await postWithConfirm(
+      actionUrl,
+      formData,
+      promptEachWarning('Continue?', 'Stage anyway'),
+    );
+    if (cancelled) {
+      btn.disabled = false;
+      btn.textContent = originalText;
+      btn.focus();
+      return;
+    }
     if (!resp.ok) {
       const errData = await resp.json().catch(() => null);
       throw new Error(errData?.detail || `HTTP ${resp.status}`);
@@ -2066,7 +2084,11 @@ export async function inlineStagedAction(actionUrl, btn = null) {
   try {
     const formData = new FormData();
     formData.append('redirect_to', '/?tab=staged');
-    const { response, cancelled } = await postWithConfirm(actionUrl, formData, promptEachWarning('Approve anyway?'));
+    const { response, cancelled } = await postWithConfirm(
+      actionUrl,
+      formData,
+      promptEachWarning('Approve anyway?', 'Approve anyway'),
+    );
     if (cancelled) {
       restoreButton();
       return;
