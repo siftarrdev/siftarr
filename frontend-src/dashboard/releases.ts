@@ -1935,10 +1935,23 @@ export async function searchEpisode(requestId, seasonNumber, episodeNumber) {
   );
 }
 
+// The episode row a button sits in, if any. Read it before a request, because a
+// re-render can detach the button.
+function enclosingEpisodeRowId(btn) {
+  return btn?.closest?.('details[id^="episode-details-"]')?.id || null;
+}
+
+// Call before the details refresh, which keeps the rows as it finds them.
+function collapseEpisodeRow(id) {
+  const row = id ? document.getElementById(id) : null;
+  if (row) row.open = false;
+}
+
 async function submitReleaseAction(btn, approveNow = false) {
   const url = btn.dataset.stageUrl;
   const fields = JSON.parse(btn.dataset.stageFields || '{}');
   const requestId = dashboardState.currentRequestId;
+  const downloadedEpisodeRowId = approveNow ? enclosingEpisodeRowId(btn) : null;
   btn.disabled = true;
   btn.setAttribute('aria-busy', 'true');
   btn.classList.add('opacity-50');
@@ -1960,6 +1973,7 @@ async function submitReleaseAction(btn, approveNow = false) {
     }
     const payload = await resp.json().catch(() => ({}));
     window.showToast(payload.message || (approveNow ? 'Release approved and sent' : 'Active staged selection updated'));
+    collapseEpisodeRow(downloadedEpisodeRowId);
     await Promise.all([
       window.refreshStagedTabData ? window.refreshStagedTabData() : Promise.resolve(),
       requestId ? window.reloadOpenDetailsIfActive?.(requestId) : Promise.resolve(),
@@ -2029,12 +2043,14 @@ export async function stageIndividualEpisodes(btn, requestId, seasonNumber) {
 }
 
 // Inline Approve/Discard on a staged release. Refreshes the staged tab and the
-// open details modal in place; expanded rows, scroll and tab stay as they are.
+// open details modal in place. Approving from an episode row closes that row;
+// other expanded rows, scroll and tab stay as they are.
 export async function inlineStagedAction(actionUrl, btn = null) {
   const torrentId = Number(actionUrl.match(/\/staged\/(\d+)\//)?.[1] || 0);
   const requestId = dashboardState.currentRequestId;
   if (busyStagedIds.has(torrentId) || busyBulkRequests.has(requestId)) return;
   const originalContent = btn ? btn.innerHTML : '';
+  const approvedEpisodeRowId = actionUrl.endsWith('/approve') ? enclosingEpisodeRowId(btn) : null;
   if (torrentId) busyStagedIds.add(torrentId);
   if (btn) {
     btn.disabled = true;
@@ -2060,6 +2076,7 @@ export async function inlineStagedAction(actionUrl, btn = null) {
       throw new Error(errorData?.detail || errorData?.message || `Server error: ${response.status}`);
     }
     const data = await response.json().catch(() => ({}));
+    collapseEpisodeRow(approvedEpisodeRowId);
     await refreshAfterStagedAction(requestId, data);
     window.showToast(data.message || 'Staged torrent updated');
   } catch (err) {
