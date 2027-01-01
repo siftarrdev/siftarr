@@ -1,5 +1,6 @@
 """Persisted model factories for tests that use the shared ``db`` fixture."""
 
+import itertools
 from datetime import date
 from typing import Any
 
@@ -8,6 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.siftarr.models import Episode, Release, Request, Rule, Season, StagedTorrent
 from app.siftarr.models.request import MediaType, RequestStatus
 from app.siftarr.models.rule import RuleType
+
+# Only one request can exist for each movie or show.
+_media_ids = itertools.count(1)
 
 
 async def _save[T](db: AsyncSession, obj: T) -> T:
@@ -26,7 +30,7 @@ async def make_request(db: AsyncSession, **overrides: Any) -> Request:
         "status": RequestStatus.PENDING,
     }
     if media_type == MediaType.MOVIE:
-        defaults["tmdb_id"] = 1
+        defaults["tmdb_id"] = next(_media_ids)
     else:
         defaults["tvdb_id"] = 1
     return await _save(db, Request(**(defaults | overrides)))

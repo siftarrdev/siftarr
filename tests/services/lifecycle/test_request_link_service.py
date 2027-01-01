@@ -341,3 +341,35 @@ async def test_webhook_season_request_links_to_existing_show(session):
     assert await _links(session) == {279: show.id, 294: show.id}
     # The show is already active, so the new link must not start another search.
     assert background.tasks == []
+
+
+@pytest.mark.parametrize(
+    ("synced_id", "status", "links"), [(279, "linked", {279, 294}), (294, "duplicate", {294})]
+)
+async def test_webhook_uses_row_that_a_sync_adds_during_the_metadata_fetch(
+    session, session_maker, monkeypatch, synced_id, status, links
+):
+    from fastapi import BackgroundTasks
+
+    from app.siftarr.routers import webhooks
+
+    async def fetch_while_sync_imports(*_args):
+        async with session_maker() as sync_session:
+            await _add_request(sync_session, tmdb_id=211288, overseerr_request_id=synced_id)
+            await sync_session.commit()
+        return "Show", 2024
+
+    monkeypatch.setattr(webhooks, "extract_media_title_and_year", fetch_while_sync_imports)
+    payload = webhooks.OverseerrWebhookPayload.model_validate(
+        {
+            "event": "mediarequested",
+            "media": {"media_type": "tv", "tmdbid": 211288},
+            "request": {"id": 294},
+        }
+    )
+
+    result = await webhooks.receive_overseerr_webhook(payload, BackgroundTasks(), session)
+
+    assert result["status"] == status
+    (show,) = (await session.execute(select(RequestModel))).scalars().all()
+    assert await _links(session) == dict.fromkeys(links, show.id)

@@ -118,7 +118,7 @@ The old duplicated developer guide and stale product specification under `docs/`
 
 Database entities and enums.
 
-- `request.py` — media request state, request metadata, and shared lifecycle status groupings/predicates
+- `request.py` — media request state (one row per movie or show, enforced by a unique index), request metadata, and shared lifecycle status groupings/predicates
 - `request_overseerr_link.py` — links each Seerr request ID to the single local request for that movie or show
 - `release.py` — searched/candidate releases, including persisted compact rule evidence/parse metadata and request-scoped detail-view indexes
 - `release_disposition.py` — durable request/scoped rejection and expiring failed-release suppression, independent of disposable search results
