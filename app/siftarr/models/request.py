@@ -103,6 +103,8 @@ class Request(Base):
         Index("ix_requests_media_type", "media_type"),
         Index("ix_requests_created_at", "created_at"),
         Index("ix_requests_next_retry_at", "next_retry_at"),
+        # One row per movie or show. Seerr requests link to it.
+        Index("uq_requests_media", "media_type", "tmdb_id", unique=True),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

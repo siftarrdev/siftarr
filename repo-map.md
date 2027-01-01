@@ -120,7 +120,7 @@ The old duplicated developer guide and stale product specification under `docs/`
 
 Database entities and enums.
 
-- `request.py` — media request state, request metadata, and shared lifecycle status groupings/predicates
+- `request.py` — media request state (one row per movie or show, enforced by a unique index), request metadata, and shared lifecycle status groupings/predicates
 - `request_overseerr_link.py` — links each Seerr request ID to the single local request for that movie or show
 - `release.py` — searched/candidate releases, including persisted compact rule evidence/parse metadata and request-scoped detail-view indexes
 - `release_disposition.py` — durable request/scoped rejection and expiring failed-release suppression, independent of disposable search results
@@ -207,7 +207,7 @@ Business logic and integrations, organized into thematic subpackages:
 - `episode_derive.py` — canonical derivation functions for TV episode/season/request statuses
 - `episode_sync_service.py` — syncing episode availability from Overseerr and Plex
 - `download_completion_service.py` — completion detection via qBit torrent list matching; qBit-finished torrents stay active until targeted Plex checks confirm availability
-- `download_health_service.py` — strict client observations, suspended-time-aware stall warnings, and user-confirmed cooldown/recovery scoped to failed coverage; missing torrents are not completion evidence; also derives the "Downloaded, but not found in Plex" warnings (24h after an observed completion) for the dashboard and request details
+- `download_health_service.py` — strict client observations, suspended-time-aware stall warnings, and user-confirmed cooldown/recovery scoped to failed coverage; missing torrents are not completion evidence; a missing torrent is closed when Plex has everything it targets; also derives the "Downloaded, but not found in Plex" warnings (24h after an observed completion) for the dashboard and request details
 - `download_queue_service.py` — active download deletion/reset workflow: removes qBit torrent data, marks Siftarr torrent discarded, and returns affected movie/TV request state to pending
 - `qbit_move_service.py` — qBit move and retention service: selects eligible completed torrents (managed first, optional unmanaged fallback), computes safe destinations using Siftarr metadata then regex fallback, moves via qBittorrent `set_location(move=True)`, updates move tracking fields on managed torrents, performs retention cleanup (remove old completed torrents by seeding_time, keep files); called from scheduler's download-completion loop
 - `overseerr_sync_service.py` — best-effort lifecycle sync back to Overseerr (approves every linked Seerr request once, records `approved_at` on its link, and backs off failed automatic attempts)

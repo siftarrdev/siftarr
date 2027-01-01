@@ -8,6 +8,7 @@ from typing import Self
 from fastapi import APIRouter, BackgroundTasks, Depends
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.siftarr import database as db_mod
@@ -75,6 +76,51 @@ class OverseerrWebhookPayload(BaseModel):
     request: OverseerrRequest | None = None
 
 
+async def _handle_existing_media(
+    db: AsyncSession,
+    payload: OverseerrWebhookPayload,
+    external_id: str,
+    created_at: datetime | None,
+    background_tasks: BackgroundTasks,
+) -> dict[str, object] | None:
+    """Link the webhook to a local request we already have, or return None."""
+    # Both mediarequested and mediaapproved can fire for the same Seerr request.
+    if payload.request and payload.request.id:
+        if payload.request.id in await linked_overseerr_request_ids(db):
+            return {
+                "status": "duplicate",
+                "message": f"Request for overseerr_request_id={payload.request.id} already exists",
+            }
+        # Another Seerr request for media we already track (for example a later
+        # season request) links to the existing row instead of adding a duplicate.
+        existing_request = await find_request_for_media(
+            db, payload.media.media_type, payload.media.tmdbid, payload.media.tvdbid
+        )
+        if existing_request is None:
+            return None
+        reactivated = await attach_overseerr_request(db, existing_request, payload.request.id)
+        apply_latest_request_info(
+            existing_request,
+            created_at,
+            payload.requestedBy.username if payload.requestedBy else None,
+            payload.requestedBy.email if payload.requestedBy else None,
+        )
+        await db.commit()
+        if reactivated:
+            background_tasks.add_task(process_request_background, existing_request.id)
+        return {"status": "linked", "request_id": existing_request.id}
+
+    existing = await db.execute(select(Request).where(Request.external_id == external_id))
+    if existing.scalar_one_or_none() is not None or await find_request_for_media(
+        db, payload.media.media_type, payload.media.tmdbid, payload.media.tvdbid
+    ):
+        return {
+            "status": "duplicate",
+            "message": f"Request for external_id={external_id} already exists",
+        }
+    return None
+
+
 @router.post("/overseerr")
 async def receive_overseerr_webhook(
     payload: OverseerrWebhookPayload,
@@ -110,38 +156,9 @@ async def receive_overseerr_webhook(
         with contextlib.suppress(ValueError, TypeError):
             created_at = datetime.fromisoformat(payload.request.created_at.replace("Z", "+00:00"))
 
-    # Deduplication: if both mediarequested and mediaapproved fire for the same
-    # Overseerr request, skip creating a duplicate.
-    if payload.request and payload.request.id:
-        if payload.request.id in await linked_overseerr_request_ids(db):
-            return {
-                "status": "duplicate",
-                "message": f"Request for overseerr_request_id={payload.request.id} already exists",
-            }
-        # Another Seerr request for media we already track (for example a later
-        # season request) links to the existing row instead of adding a duplicate.
-        existing_request = await find_request_for_media(
-            db, media_type, payload.media.tmdbid, payload.media.tvdbid
-        )
-        if existing_request is not None:
-            reactivated = await attach_overseerr_request(db, existing_request, payload.request.id)
-            apply_latest_request_info(
-                existing_request,
-                created_at,
-                payload.requestedBy.username if payload.requestedBy else None,
-                payload.requestedBy.email if payload.requestedBy else None,
-            )
-            await db.commit()
-            if reactivated:
-                background_tasks.add_task(process_request_background, existing_request.id)
-            return {"status": "linked", "request_id": existing_request.id}
-    else:
-        existing = await db.execute(select(Request).where(Request.external_id == external_id))
-        if existing.scalar_one_or_none() is not None:
-            return {
-                "status": "duplicate",
-                "message": f"Request for external_id={external_id} already exists",
-            }
+    existing = await _handle_existing_media(db, payload, external_id, created_at, background_tasks)
+    if existing is not None:
+        return existing
 
     # Fetch title and year from Overseerr media details
     title = ""
@@ -170,10 +187,20 @@ async def receive_overseerr_webhook(
         created_at=created_at,
     )
     db.add(request)
-    await db.flush()
-    if payload.request and payload.request.id:
-        await add_overseerr_link(db, request, payload.request.id)
-    await db.commit()
+    try:
+        await db.flush()
+        if payload.request and payload.request.id:
+            await add_overseerr_link(db, request, payload.request.id)
+        await db.commit()
+    except IntegrityError:
+        # A sync or another webhook added this media during the metadata fetch.
+        await db.rollback()
+        existing = await _handle_existing_media(
+            db, payload, external_id, created_at, background_tasks
+        )
+        if existing is None:
+            raise
+        return existing
     await db.refresh(request)
 
     # Queue background task to process request (placeholder for now)

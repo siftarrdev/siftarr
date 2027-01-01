@@ -160,6 +160,21 @@ async def test_discard_logs_manual_rejection(db, discard_log):
     discard_log.assert_called_once_with(request=request, rejected_torrent=torrent)
 
 
+@pytest.mark.parametrize("media_type", list(MediaType))
+@pytest.mark.parametrize("status", [RequestStatus.DENIED, RequestStatus.PENDING])
+async def test_discard_schedules_a_search_unless_the_request_is_denied(db, media_type, status):
+    request, torrent = await stage(db, media_type=media_type, request_status=status)
+    if media_type == MediaType.TV:
+        await make_season(db, request, episodes=1, status=status)
+        await db.commit()
+
+    await bulk(db, "discard", [torrent.id])
+
+    await db.refresh(request)
+    assert request.status == status
+    assert (request.next_retry_at is None) == (status == RequestStatus.DENIED)
+
+
 @pytest.mark.parametrize(
     ("qbit_response", "expected_hash"),
     [
