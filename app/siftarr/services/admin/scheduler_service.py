@@ -448,6 +448,8 @@ class SchedulerService:
                     plex_polling = PlexPollingService(db, plex)
                     try:
                         await DownloadHealthService(db, qbittorrent).observe()
+                        # The completion check returns early without request-backed rows.
+                        await db.commit()
                     except Exception:
                         # Health observations must never prevent the existing
                         # completion and move workflow from running.

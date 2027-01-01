@@ -72,6 +72,8 @@
                     class="tab-button border-b-2 border-transparent pb-3 text-sm font-medium text-gray-500 hover:text-gray-300 whitespace-nowrap">Finished</button>
             <button onclick="showTab('rejected')" id="tab-rejected"
                     class="tab-button border-b-2 border-transparent pb-3 text-sm font-medium text-gray-500 hover:text-gray-300 whitespace-nowrap">Denied</button>
+            <button onclick="showTab('search')" id="tab-search"
+                    class="tab-button border-b-2 border-transparent pb-3 text-sm font-medium text-gray-500 hover:text-gray-300 whitespace-nowrap">Manual search</button>
         </nav>
     </div>
 
@@ -666,6 +668,47 @@
         </div>
         {% else %}<p class="text-gray-500">No denied requests.</p>{% endif %}
     </div>
+
+    {# ═══════════════ MANUAL SEARCH TAB ═══════════════ #}
+    {# Filled client-side by manual_search.ts; live refreshes must not replace it. #}
+    <div id="content-search" class="tab-content hidden">
+        <div class="card">
+            <form id="manual-search-form" class="card-body space-y-3">
+                <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
+                    <div class="min-w-0 sm:flex-1">
+                        <label for="manual-search-query" class="form-label">Title</label>
+                        <input type="search" id="manual-search-query" required placeholder="Dune 2021 2160p" class="form-input mt-1 w-full">
+                    </div>
+                    <div>
+                        <label for="manual-search-type" class="form-label">Type</label>
+                        <select id="manual-search-type" class="form-input mt-1 w-full">
+                            <option value="movie">Movie</option>
+                            <option value="tv">TV</option>
+                        </select>
+                    </div>
+                    <button type="submit" class="btn-primary">Search</button>
+                </div>
+                <p class="text-xs text-gray-500">Downloads go straight to qBittorrent. No request is created, and existing files are not removed.</p>
+            </form>
+        </div>
+        <div id="manual-search-controls" class="mt-4 hidden flex flex-wrap items-center gap-3">
+            <select id="manual-search-resolution" aria-label="Resolution" class="form-input w-auto">
+                <option value="">All resolutions</option>
+            </select>
+            <label class="flex items-center gap-2 text-sm text-gray-300">
+                <input type="checkbox" id="manual-search-hdr" class="rounded-sm border-gray-600 bg-surface-900 text-brand-500 focus:ring-brand-500">
+                HDR / Dolby Vision only
+            </label>
+            <select id="manual-search-sort" aria-label="Sort releases" class="form-input w-auto">
+                <option value="score">Sort by score</option>
+                <option value="size">Sort by size</option>
+                <option value="seeders">Sort by seeders</option>
+                <option value="newest">Sort by newest</option>
+            </select>
+            <span id="manual-search-count" class="text-xs text-gray-500 tabular-nums" aria-live="polite"></span>
+        </div>
+        <div id="manual-search-results" class="mt-4"></div>
+    </div>
 </div>
 
 {# ═══════════════ REQUEST DETAILS MODAL ═══════════════ #}
@@ -987,6 +1030,7 @@ window.siftarrStaticVersion = {{ static_version | tojson }};
     "/static/js/dashboard/modals.js": "{{ url_for('static', path='/js/dashboard/modals.js') }}?v={{ static_version }}",
     "/static/js/dashboard/search_sse.js": "{{ url_for('static', path='/js/dashboard/search_sse.js') }}?v={{ static_version }}",
     "/static/js/dashboard/download_health.js": "{{ url_for('static', path='/js/dashboard/download_health.js') }}?v={{ static_version }}",
+    "/static/js/dashboard/manual_search.js": "{{ url_for('static', path='/js/dashboard/manual_search.js') }}?v={{ static_version }}",
     "/static/js/dashboard/core/state.js": "{{ url_for('static', path='/js/dashboard/core/state.js') }}?v={{ static_version }}",
     "/static/js/dashboard/core/column-resizer.js": "{{ url_for('static', path='/js/dashboard/core/column-resizer.js') }}?v={{ static_version }}"
   }

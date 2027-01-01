@@ -63,6 +63,19 @@ def test_dashboard_entry_cache_busts_imported_modules():
     assert '"/static/js/dashboard/details.js"' in template
     assert "dashboard/details.js') }}?v={{ static_version }}" in template
     assert '"/static/js/dashboard/core/state.js"' in template
+    assert '"/static/js/dashboard/manual_search.js"' in template
+
+
+def test_manual_search_tab_renders_without_staging_mode():
+    html = templates.env.get_template("dashboard.html").render(
+        url_for=lambda name, path: f"/static{path}",
+        static_version="test",
+        stats={},
+        staging_mode_enabled=False,
+    )
+
+    assert 'id="tab-search"' in html
+    assert 'id="content-search"' in html
 
 
 def test_dashboard_modals_exports_inline_handler_names():

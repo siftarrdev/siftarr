@@ -444,6 +444,15 @@ class ProwlarrService:
         except ValueError, AttributeError:
             return None
 
+    async def search_text(self, query: str, category: int) -> ProwlarrSearchResult:
+        """Run an uncached plain-text search in one category."""
+        params = {
+            "type": "search",
+            "query": self._normalize_search_title(query),
+            "categories": [category],
+        }
+        return await self._search(params, cacheable=False)
+
     async def search_by_tmdbid(
         self,
         tmdbid: int,

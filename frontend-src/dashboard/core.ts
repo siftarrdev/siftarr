@@ -81,6 +81,7 @@ export function showTab(tabName) {
   content.classList.remove('hidden');
   tab.classList.remove('border-transparent', 'text-gray-500');
   tab.classList.add('border-brand-500', 'text-brand-400');
+  tab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   setActiveTab(tabName);
   if (tabName === 'staged') {
     if (window.refreshStagedTabData) window.refreshStagedTabData();
@@ -300,8 +301,9 @@ export async function refreshCurrentTabContent() {
     const doc = await fetchPageDoc();
     if (!doc) return;
 
-    // Update tab content
-    const newTabContent = doc.getElementById('content-' + tabName);
+    // Update tab content. The manual search tab is filled client-side, so the
+    // server markup would wipe its query and results.
+    const newTabContent = tabName === 'search' ? null : doc.getElementById('content-' + tabName);
     if (newTabContent) {
       activeTabEl.innerHTML = newTabContent.innerHTML;
     }

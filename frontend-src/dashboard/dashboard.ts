@@ -13,11 +13,13 @@ import '/static/js/dashboard/staged.js';
 import '/static/js/dashboard/download_health.js';
 import '/static/js/dashboard/modals.js';
 import '/static/js/dashboard/search_sse.js';
+import { initManualSearch } from '/static/js/dashboard/manual_search.js';
 import { ColumnResizer } from '/static/js/dashboard/core/column-resizer.js';
 
 // Initialize on DOM ready
 function initDashboard() {
   window.initDownloadHealth?.();
+  initManualSearch();
   // Initialize column resizer
   const columnResizer = new ColumnResizer();
 

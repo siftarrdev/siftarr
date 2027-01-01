@@ -71,6 +71,7 @@ HEALTH_EVENT_RECOVERED = "download_health_recovered"
 
 # How long Plex gets to match a finished download before Siftarr warns.
 PLEX_MATCH_GRACE = timedelta(hours=24)
+MANUAL_MISSING_GRACE = timedelta(hours=24)
 
 # qBittorrent states in these groups do not represent useful download work.
 # Time spent there is accumulated separately and removed when a torrent resumes.
@@ -253,6 +254,10 @@ class DownloadHealthService:
         for staged, request, attempt in rows:
             if request is not None and is_terminal_request_status(request.status):
                 continue
+            # A manual download has no request to complete. Stop watching once it
+            # finishes, so that later removal from qBittorrent is not a problem.
+            if staged.request_id is None and attempt is not None and attempt.completed_at:
+                continue
             if attempt is None:
                 first_observed = historical.get(staged.id) or _as_utc(staged.created_at) or now
                 attempt = DownloadHealth(
@@ -417,6 +422,24 @@ class DownloadHealthService:
             )
         return self._serialize_attempt(attempt, now=now)
 
+    def _observe_absent_manual(
+        self, staged: StagedTorrent, attempt: DownloadHealth, *, now: datetime
+    ) -> dict[str, object]:
+        """Retire a manual download only after a long absence.
+
+        No page can act on a missing manual download, so it is never a problem.
+        One list can be partial, for example just after qBittorrent restarts.
+        """
+        attempt.last_observed_at = now
+        attempt.last_observation = {"qbit_available": True, "found": False}
+        attempt.missing_since = attempt.missing_since or now
+        attempt.status = HEALTH_STATUS_MONITORING
+        if now - (_as_utc(attempt.missing_since) or now) >= MANUAL_MISSING_GRACE:
+            staged.status = "discarded"
+            attempt.status = HEALTH_STATUS_RECOVERED
+            attempt.superseded_at = now
+        return self._serialize_attempt(attempt, now=now)
+
     async def _observe_torrent(
         self,
         attempt: DownloadHealth,
@@ -556,8 +579,9 @@ class DownloadHealthService:
             "last_observed_at": (_iso(attempt.last_observed_at)),
             "warning_at": _iso(attempt.warning_at),
             "recovery_eligible_at": (_iso(attempt.recovery_eligible_at)),
-            "replacement_available": attempt.status
-            in {HEALTH_STATUS_RECOVERY_ELIGIBLE, HEALTH_STATUS_MISSING},
+            # Recovery returns a request to search, so it needs one.
+            "replacement_available": attempt.request_id is not None
+            and attempt.status in {HEALTH_STATUS_RECOVERY_ELIGIBLE, HEALTH_STATUS_MISSING},
             "original_remains_in_qbit": True,
         }
 
@@ -612,6 +636,8 @@ class DownloadHealthService:
                 attempt.last_observation = {"qbit_available": True, "found": False}
                 self._resolve_available(attempt, now=observed_at)
                 serialized.append(self._serialize_attempt(attempt, now=observed_at))
+            elif torrent is None and not ambiguous and staged.request_id is None:
+                serialized.append(self._observe_absent_manual(staged, attempt, now=observed_at))
             elif torrent is None:
                 serialized.append(
                     await self._observe_missing(attempt, now=observed_at, ambiguous=ambiguous)

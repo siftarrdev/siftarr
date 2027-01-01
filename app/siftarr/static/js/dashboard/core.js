@@ -66,6 +66,7 @@ export function showTab(tabName) {
   content.classList.remove('hidden');
   tab.classList.remove('border-transparent', 'text-gray-500');
   tab.classList.add('border-brand-500', 'text-brand-400');
+  tab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   setActiveTab(tabName);
   if (tabName === 'staged') {
     if (window.refreshStagedTabData) window.refreshStagedTabData();
@@ -248,7 +249,7 @@ export async function refreshCurrentTabContent() {
   try {
     const doc = await fetchPageDoc();
     if (!doc) return;
-    const newTabContent = doc.getElementById('content-' + tabName);
+    const newTabContent = tabName === 'search' ? null : doc.getElementById('content-' + tabName);
     if (newTabContent) {
       activeTabEl.innerHTML = newTabContent.innerHTML;
     }
