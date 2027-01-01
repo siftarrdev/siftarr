@@ -631,11 +631,13 @@ async def _discard_torrent(torrent: StagedTorrent, db: AsyncSession) -> tuple[st
                     reason="Manually discarded",
                     staged_torrent_id=torrent.id,
                 )
-                await PendingQueueService(db).add_to_queue(
-                    request.id,
-                    error_message="Selected release was manually discarded",
-                    commit=False,
-                )
+                # A denied request can still hold staged releases. Do not search for it again.
+                if request.status != RequestStatus.DENIED:
+                    await PendingQueueService(db).add_to_queue(
+                        request.id,
+                        error_message="Selected release was manually discarded",
+                        commit=False,
+                    )
 
     torrent.status = "discarded"
     if request:
