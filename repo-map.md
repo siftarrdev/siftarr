@@ -39,6 +39,8 @@ Primary flow:
 6. Background services track retries, lifecycle state, Plex polling, and completion
 7. Dashboard, Stats, and settings UI expose control and visibility; request details can filter/sort stored release results, stage or directly approve releases, manually reject candidates, rerun request/season/episode searches, show search history, compare staged alternatives, and coalesce SSE-triggered DB-backed live result refreshes without losing modal state
 
+Manual search flow (no request): the user searches any title (`GET /manual-search/results`), every release is returned with its rule result, and the chosen one goes straight to qBittorrent as an approved `StagedTorrent` with no `request_id`. Staging mode, Seerr and Plex completion do not apply.
+
 ## Top-level repository layout
 
 - `app/siftarr/` — main application package
@@ -149,6 +151,7 @@ HTTP route layer.
 - `stats.py` — protected Stats page and JSON data endpoint for all-time, preset, and custom date ranges, including chart-ready time-series payloads
 - `staged.py` — staged torrent review/approval endpoints, staged-alternative comparison API, and session/API-key staging decision-log API
 - `download_health.py` — protected persisted-health listing and explicitly confirmed recovery API; recovery leaves qBittorrent torrents and files untouched
+- `manual_search.py` — text search and direct download without a request
 - `webhooks.py` — inbound webhook handling; validates movie/TV media types and requires a positive TMDB or TVDB identifier before request creation
 
 ### `app/siftarr/services/`
@@ -214,6 +217,7 @@ Business logic and integrations, organized into thematic subpackages:
 **`releases/`** — Release processing and staging
 - `release_parser.py` — parse release names; classifies exact episodes, season/multi-season/complete-series packs, multi-episode packs; `cached_parse_release_coverage` (lru_cache, maxsize=4096)
 - `release_serializers.py` — API-facing serialization helpers
+- `manual_search_service.py` — request-less search evaluation, confirmations, qBittorrent handoff and tracking
 - `release_storage.py` — release persistence and reconstruction helpers; `store_search_results()` scopes cleanup by search source
 - `staging_service.py` — stage/send workflows, staged torrent handling, and release handoff; sets TV episode statuses for handed-off releases without downgrading COMPLETED episodes
 - `release_disposition_service.py` / `release_validation_service.py` — identity keys and target scopes, durable rejection matching, and shared identity/disposition handoff checks
@@ -265,6 +269,7 @@ Tests mirror the service subpackage organization under `tests/services/`:
 - `tests/routers/auth/test_session_cookies.py` — HTTP response checks for configurable Secure session cookies
 - `tests/test_startup_logging.py` — app, uvicorn, and entrypoint log output after the in-process startup migration
 - `tests/routers/test_webhooks.py` — webhook payload validation and accepted request creation
+- `tests/routers/test_manual_search.py` — manual search results, errors, confirmation and tracking
 - `tests/routers/dashboard/` — dashboard page/API/action coverage, including details controls and SSE search streams
 - `tests/routers/settings/` — settings page, connections, maintenance, and jobs coverage
 - `tests/routers/stats/` — Stats page/API coverage, including protection, range validation, and JSON payload shape

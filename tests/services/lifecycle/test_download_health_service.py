@@ -279,6 +279,7 @@ async def test_outage_does_not_turn_existing_state_into_missing():
 async def test_missing_torrent_is_a_problem_but_not_completion_evidence():
     row = staged()
     health = attempt()
+    row.request_id = health.request_id = 1  # A manual download is never listed as missing.
     service, db = service_for(row, health, [])
 
     result = await service.observe(datetime(2026, 9, 6, 12, tzinfo=UTC))
@@ -440,3 +441,39 @@ async def test_recovery_resets_all_covered_multi_episode_episodes_only(db, recov
     assert affected["episodes"] == ["S01E01", "S01E02", "S01E03"]
     assert staged_row.status == "replaced"
     qbit.delete_torrent.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_manual_download_survives_a_partial_qbit_list(db):
+    row = await make_staged_torrent(db, status="approved", info_hash="a" * 40)
+    await db.commit()
+    torrents = [{"hash": "a" * 40, "progress": 0.5, "state": "downloading"}]
+    qbit = DatabaseQbit(torrents)
+    service = DownloadHealthService(db, cast(QbittorrentService, qbit))
+    await service.observe(RECOVERY_NOW)
+
+    qbit.torrents = []
+    absent = await service.observe(RECOVERY_NOW + timedelta(hours=1))
+    assert absent["problems"] == []
+    assert await service.list_problems() == []
+
+    qbit.torrents = torrents
+    await service.observe(RECOVERY_NOW + timedelta(hours=2))
+    qbit.torrents = []
+    await service.observe(RECOVERY_NOW + timedelta(hours=30))
+
+    # The reappearance restarted the grace period.
+    assert row.status == "approved"
+
+
+@pytest.mark.asyncio
+async def test_never_seen_manual_download_is_retired_after_the_grace_period(db):
+    row = await make_staged_torrent(db, status="approved", info_hash="a" * 40)
+    await db.commit()
+    service = DownloadHealthService(db, cast(QbittorrentService, DatabaseQbit()))
+
+    first = await service.observe(RECOVERY_NOW)
+    assert (first["problems"], row.status) == ([], "approved")
+
+    await service.observe(RECOVERY_NOW + timedelta(hours=24))
+    assert row.status == "discarded"

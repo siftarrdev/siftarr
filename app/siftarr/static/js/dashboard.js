@@ -6,9 +6,11 @@ import '/static/js/dashboard/staged.js';
 import '/static/js/dashboard/download_health.js';
 import '/static/js/dashboard/modals.js';
 import '/static/js/dashboard/search_sse.js';
+import { initManualSearch } from '/static/js/dashboard/manual_search.js';
 import { ColumnResizer } from '/static/js/dashboard/core/column-resizer.js';
 function initDashboard() {
   window.initDownloadHealth?.();
+  initManualSearch();
   const columnResizer = new ColumnResizer();
   window.reinitColumnResizer = () => columnResizer.attachHandles();
   const initialTab = new URLSearchParams(window.location.search).get('tab');

@@ -16,8 +16,12 @@ from app.siftarr.models._base import utc_now
 from app.siftarr.models.activity_log import EventType
 from app.siftarr.models.request import MediaType, Request
 from app.siftarr.models.staged_torrent import StagedTorrent
-from app.siftarr.services.integrations.qbittorrent_service import QbittorrentService
+from app.siftarr.services.integrations.qbittorrent_service import (
+    MediaCategory,
+    QbittorrentService,
+)
 from app.siftarr.services.lifecycle.activity_log_service import ActivityLogService
+from app.siftarr.services.releases.release_parser import parse_release_title_identity
 from app.siftarr.services.utils.safe_names import safe_folder_name
 from app.siftarr.services.utils.torrent_identity import normalize_torrent_name
 
@@ -113,7 +117,12 @@ class QbitMoveService:
         candidates: list[_MoveCandidate] = []
         managed_hashes: set[str] = set()
         used_hashes: set[str] = set()
-        for staged, request in rows:
+        # Rows with a request go first, so that they claim a shared torrent.
+        for staged, request in sorted(rows, key=lambda row: row[0].request_id is None):
+            if staged.request_id is None and (staged.info_hash or "").lower() in used_hashes:
+                # The request's move covers this copy. Retire it from later runs too.
+                staged.move_status = "moved"
+                continue
             torrent = self._match_completed_torrent(
                 staged, completed, completed_by_hash, used_hashes
             )
@@ -123,7 +132,12 @@ class QbitMoveService:
             if torrent_hash:
                 managed_hashes.add(torrent_hash)
                 used_hashes.add(torrent_hash)
-            destination = self._destination_for(torrent, request=request)
+            # Without a request, the category Siftarr assigned says more than the name.
+            destination = self._destination_for(
+                torrent,
+                request=request,
+                category=torrent.get("category") if request is None else None,
+            )
             if destination is None:
                 await self._mark_managed_error(staged, "unsafe_destination", torrent)
                 continue
@@ -163,7 +177,7 @@ class QbitMoveService:
         if staged.info_hash:
             torrent = completed_by_hash.get(staged.info_hash.lower())
             if torrent is not None:
-                return torrent
+                return None if staged.info_hash.lower() in used_hashes else torrent
 
         title_norm = normalize_torrent_name(staged.title)
         if not title_norm:
@@ -181,14 +195,27 @@ class QbitMoveService:
         torrent: dict[str, Any],
         *,
         request: Request | None,
+        category: str | None = None,
     ) -> Path | None:
         movie_root = _resolved(self.settings.qbittorrent_move_movie_root)
         tv_root = _resolved(self.settings.qbittorrent_move_tv_root)
 
         if request is not None and request.media_type == MediaType.TV:
             root, subfolder = tv_root, safe_folder_name(request.title, "Unknown Show")
-        elif request is not None and request.media_type == MediaType.MOVIE:
+        elif (
+            request is not None and request.media_type == MediaType.MOVIE
+        ) or category == MediaCategory.MOVIES:
             root, subfolder = movie_root, None
+        elif category == MediaCategory.TV:
+            # Anime names lead with "[Group]" and end with " - 05".
+            name = re.sub(r"^(?:\s*\[[^\]]*\])+\s*", "", str(torrent.get("name") or ""))
+            show = (parse_release_title_identity(name) or "").replace(".", " ").replace("_", " ")
+            show = re.sub(r"\s\(?\d{4}\)?$", "", show.strip())
+            show = re.sub(
+                r"\s(?:the\s)?complete(?:\s(?:series|collection))?$", "", show, flags=re.IGNORECASE
+            )
+            show = re.sub(r"\s-\s\d{1,3}$", "", show)
+            root, subfolder = tv_root, safe_folder_name(show.title(), "Unknown Show")
         else:
             name = str(torrent.get("name") or "")
             match = TV_PATTERN.search(name)

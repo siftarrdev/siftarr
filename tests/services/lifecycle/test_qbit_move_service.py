@@ -161,3 +161,21 @@ async def test_disabled_service_skips_qbit(session_maker):
 
         assert (result.moved, result.removed, result.errors) == (0, 0, 0)
         qbit.get_completed_torrents.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manual_anime_episode_moves_to_the_show_folder(session_maker):
+    async with session_maker() as session:
+        await make_staged_torrent(session, status="approved", info_hash="abc123")
+        await session.commit()
+        qbit = AsyncMock()
+        qbit.get_completed_torrents.return_value = [
+            {"hash": "abc123", "name": "[Grp] Example Show - 05 [1080p]", "category": "sonarr"}
+        ]
+        qbit.set_torrent_location.return_value = True
+
+        await QbitMoveService(session, qbit, _settings()).run()
+
+        qbit.set_torrent_location.assert_awaited_once_with(
+            "abc123", "/media/tv/Example Show", move=True
+        )
