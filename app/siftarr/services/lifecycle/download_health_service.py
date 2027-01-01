@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -27,6 +28,7 @@ from app.siftarr.models.download_health import (
     HEALTH_STATUS_WARNING,
     DownloadHealth,
 )
+from app.siftarr.models.episode import Episode
 from app.siftarr.models.request import (
     NON_TERMINAL_REQUEST_STATUSES,
     RESETTABLE_EPISODE_DOWNLOAD_STATUSES,
@@ -36,7 +38,7 @@ from app.siftarr.models.request import (
     is_terminal_request_status,
 )
 from app.siftarr.models.season import Season
-from app.siftarr.models.staged_torrent import StagedTorrent
+from app.siftarr.models.staged_torrent import STAGED_STATUS_APPROVED, StagedTorrent
 from app.siftarr.services.integrations.qbittorrent_service import QbittorrentService
 from app.siftarr.services.lifecycle.download_completion_service import (
     download_completed_torrent_ids,
@@ -47,8 +49,11 @@ from app.siftarr.services.lifecycle.episode_derive import (
 )
 from app.siftarr.services.releases.release_disposition_service import ReleaseDispositionService
 from app.siftarr.services.releases.release_parser import (
+    aired_after,
     cached_parse_release_coverage,
     episode_numbers_from_title,
+    named_episode_numbers,
+    parse_release_episode_keys,
 )
 from app.siftarr.services.utils.torrent_identity import (
     normalize_torrent_name,
@@ -304,6 +309,81 @@ class DownloadHealthService:
             return candidates[0], False
         return None, len(candidates) > 1
 
+    async def _available_torrent_ids(
+        self, rows: Sequence[tuple[StagedTorrent, Request | None, DownloadHealth | None]]
+    ) -> set[int]:
+        """Return the torrents whose complete target is already on Plex."""
+        episodes: dict[int, dict[tuple[int, int], tuple[RequestStatus, date | None]]] = {}
+        tv_ids = {
+            request.id
+            for _staged, request, _attempt in rows
+            if request is not None and request.media_type == MediaType.TV
+        }
+        if tv_ids:
+            result = await self.db.execute(
+                select(
+                    Season.request_id,
+                    Season.season_number,
+                    Episode.episode_number,
+                    Episode.status,
+                    Episode.air_date,
+                )
+                .join(Episode, Episode.season_id == Season.id)
+                .where(Season.request_id.in_(tv_ids))
+            )
+            for request_id, season, number, status, air_date in result.all():
+                episodes.setdefault(request_id, {})[season, number] = (status, air_date)
+        return {
+            staged.id
+            for staged, request, _attempt in rows
+            if request is not None
+            and (
+                self._episodes_available(staged, episodes.get(request.id, {}))
+                if request.media_type == MediaType.TV
+                else request.status == RequestStatus.COMPLETED
+            )
+        }
+
+    @staticmethod
+    def _episodes_available(
+        staged: StagedTorrent,
+        episodes: dict[tuple[int, int], tuple[RequestStatus, date | None]],
+    ) -> bool:
+        """Return whether every episode this release targets is on Plex.
+
+        Anything unknown counts as not available: a title that cannot be parsed,
+        or a named season or episode that the request does not have. A pack does
+        not target episodes that aired after it was picked.
+        """
+        coverage = cached_parse_release_coverage(staged.title)
+        if coverage.episode_number is not None:
+            season = coverage.season_numbers[0]
+            targets = {(season, number) for number in named_episode_numbers(staged.title)}
+            targets.update(parse_release_episode_keys(staged.title))
+        else:
+            seasons = set(coverage.season_numbers)
+            if not seasons <= {season for season, _number in episodes}:
+                return False
+            picked_on = staged.created_at.date()
+            targets = {
+                key
+                for key, (status, air_date) in episodes.items()
+                if (coverage.is_complete_series or key[0] in seasons)
+                and status != RequestStatus.UNRELEASED
+                and not aired_after(air_date, picked_on)
+            }
+        return bool(targets) and all(
+            key in episodes and episodes[key][0] == RequestStatus.COMPLETED for key in targets
+        )
+
+    @staticmethod
+    def _resolve_available(attempt: DownloadHealth, *, now: datetime) -> None:
+        """Close an attempt that no longer matters because its media is on Plex."""
+        attempt.last_observed_at = now
+        attempt.status = HEALTH_STATUS_HEALTHY
+        attempt.missing_since = None
+        attempt.failure_reason = None
+
     @staticmethod
     def _stall_age_seconds(attempt: DownloadHealth, now: datetime) -> float | None:
         anchor = _as_utc(attempt.last_progress_at or attempt.progress_started_at)
@@ -488,6 +568,20 @@ class DownloadHealthService:
         observed_at = _as_utc(now) or datetime.now(UTC)
         rows = await self._load_approved_rows()
         attempts = await self._ensure_attempts(rows, now=observed_at)
+        # Terminal requests are not observed, so a problem recorded before the
+        # request completed must be closed here.
+        ended = [
+            (staged, request, attempt)
+            for staged, request, attempt in rows
+            if attempt is not None
+            and attempt.status in HEALTH_PROBLEM_STATUSES
+            and request is not None
+            and is_terminal_request_status(request.status)
+        ]
+        available = await self._available_torrent_ids(ended)
+        for staged, _request, attempt in ended:
+            if staged.id in available:
+                self._resolve_available(attempt, now=observed_at)
         if not attempts and not fetch_when_empty:
             return {"qbit_available": True, "observed_at": observed_at.isoformat(), "problems": []}
 
@@ -503,10 +597,22 @@ class DownloadHealthService:
             }
 
         by_hash, by_name = self._torrent_maps(torrents)
+        matches = {
+            staged.id: self._match_torrent(staged, attempt, by_hash, by_name)
+            for staged, _request, attempt in attempts
+        }
+        # Users remove finished torrents from qBittorrent after Plex has the media.
+        available = await self._available_torrent_ids(
+            [row for row in attempts if matches[row[0].id][0] is None]
+        )
         serialized: list[dict[str, object]] = []
         for staged, _request, attempt in attempts:
-            torrent, ambiguous = self._match_torrent(staged, attempt, by_hash, by_name)
-            if torrent is None:
+            torrent, ambiguous = matches[staged.id]
+            if staged.id in available:
+                attempt.last_observation = {"qbit_available": True, "found": False}
+                self._resolve_available(attempt, now=observed_at)
+                serialized.append(self._serialize_attempt(attempt, now=observed_at))
+            elif torrent is None:
                 serialized.append(
                     await self._observe_missing(attempt, now=observed_at, ambiguous=ambiguous)
                 )
@@ -521,11 +627,18 @@ class DownloadHealthService:
         }
 
     async def list_problems(self, *, now: datetime | None = None) -> list[dict[str, object]]:
-        """Return persisted problems without polling qBittorrent."""
+        """Return persisted problems without polling qBittorrent.
+
+        The join skips attempts whose torrent a newer selection superseded.
+        """
         observed_at = _as_utc(now) or datetime.now(UTC)
         result = await self.db.execute(
             select(DownloadHealth)
-            .where(DownloadHealth.status.in_(HEALTH_PROBLEM_STATUSES))
+            .join(StagedTorrent, StagedTorrent.id == DownloadHealth.staged_torrent_id)
+            .where(
+                DownloadHealth.status.in_(HEALTH_PROBLEM_STATUSES),
+                StagedTorrent.status == STAGED_STATUS_APPROVED,
+            )
             .order_by(DownloadHealth.recovery_eligible_at.desc(), DownloadHealth.warning_at.desc())
         )
         return [self._serialize_attempt(row, now=observed_at) for row in result.scalars().all()]
